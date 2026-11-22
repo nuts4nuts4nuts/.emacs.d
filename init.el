@@ -1231,8 +1231,8 @@ and leaving a noweb reference in its place."
 (use-package doc-view
   :bind
   (:map doc-view-mode-map
-		("<volume-up>" . #'doc-view-scroll-up-or-next-page)
-		("<volume-down>" .  #'doc-view-scroll-down-or-previous-page)))
+		("<volume-down>" . #'doc-view-scroll-up-or-next-page)
+		("<volume-up>" .  #'doc-view-scroll-down-or-previous-page)))
 
 (when (display-graphic-p)
   (use-package pdf-tools
@@ -1264,8 +1264,8 @@ and leaving a noweb reference in its place."
   (setq nov-save-place-file "~/org/nov-places")
   :bind
   (:map nov-mode-map
-		("<volume-up>" . #'dkj/nov-scroll-up)
-		("<volume-down>" . #'dkj/nov-scroll-down)
+		("<volume-down>" . #'dkj/nov-scroll-up)
+		("<volume-up>" . #'dkj/nov-scroll-down)
 		("C-v" . #'dkj/nov-scroll-up)
 		("M-v" . #'dkj/nov-scroll-down)
 		("SPC" . #'dkj/nov-scroll-up)
@@ -1632,7 +1632,39 @@ operates on the current EPUB and refreshes the buffer."
   :vc (:url "https://github.com/editor-code-assistant/eca-emacs" :rev :newest))
 
 (use-package agent-shell
-  :ensure t)
+  :ensure t
+  :config
+  ;; `system-sleep' requires D-Bus/logind, which isn't available on Android.
+  (when (eq system-type 'android)
+    (setq agent-shell-inhibit-system-sleep nil))
+
+  (define-minor-mode dkj/agent-shell-yolo-mode
+    "Buffer-local minor mode that auto-approves all `agent-shell' permissions."
+    :lighter " YOLO"
+    (if dkj/agent-shell-yolo-mode
+        (setq-local agent-shell-permission-responder-function
+                    #'agent-shell-permission-allow-always)
+      (kill-local-variable 'agent-shell-permission-responder-function)))
+
+  (defun dkj/agent-shell-toggle-yolo ()
+    "Toggle YOLO (auto-approve all permissions) for the current `agent-shell' session."
+    (interactive)
+    (let ((shell-buffer (or (and (derived-mode-p 'agent-shell-mode)
+                                 (current-buffer))
+                            (and (fboundp 'agent-shell-viewport--shell-buffer)
+                                 (agent-shell-viewport--shell-buffer)))))
+      (unless shell-buffer
+        (user-error "Not in an agent-shell buffer"))
+      (with-current-buffer shell-buffer
+        (dkj/agent-shell-yolo-mode 'toggle)
+        (message "agent-shell YOLO mode %s (%s)"
+                 (if dkj/agent-shell-yolo-mode "enabled" "disabled")
+                 (buffer-name shell-buffer)))))
+
+  (keymap-set agent-shell-mode-map "C-c C-y" #'dkj/agent-shell-toggle-yolo)
+  (with-eval-after-load 'agent-shell-viewport
+    (keymap-set agent-shell-viewport-view-mode-map "C-c C-y" #'dkj/agent-shell-toggle-yolo)
+    (keymap-set agent-shell-viewport-edit-mode-map "C-c C-y" #'dkj/agent-shell-toggle-yolo)))
 
 (connection-local-set-profile-variables
  'remote-direct-async-process
@@ -1651,17 +1683,42 @@ operates on the current EPUB and refreshes the buffer."
   :config
   (agent-shell-tramp-mode 1))
 
+(use-package agent-shell-notifications
+  :vc (:url "https://github.com/zackattackz/agent-shell-notifications"
+       :rev :newest
+       :ignored-files ("agent-shell-notifications-knockknock.el"
+                       "agent-shell-notifications-tests.el"))
+  :after agent-shell
+  :hook
+  (agent-shell-mode . agent-shell-notifications-mode)
+  (agent-shell-viewport-edit-mode . agent-shell-notifications-viewport-edit-mode)
+  (agent-shell-viewport-view-mode . agent-shell-notifications-viewport-view-mode)
+  :init
+  ;; Default backend is libnotify (D-Bus), so route through `alert' on macOS and Android
+  ;; (already configured for osx-notifier / android-notifications).
+  ;; Must be set before loading `agent-shell-notifications', which loads its provider at require time.
+  (when (memq system-type '(darwin android))
+    (setq agent-shell-notifications-provider nil
+          agent-shell-notifications-send-function
+          (lambda (plist)
+            (require 'alert)
+            (alert (or (plist-get plist :body) "")
+                   :title (or (plist-get plist :title) "Agent-shell")
+                   :severity 'moderate)
+            nil)
+          agent-shell-notifications-close-function #'ignore)))
+
 (defun dkj/org-good-or-scroll ()
   (interactive)
   (if (org-srs-reviewing-p)
 	  (org-srs-review-rate-good)
-	(scroll-up-command)))
+	(scroll-down-command)))
 
 (defun dkj/org-again-or-scroll ()
   (interactive)
   (if (org-srs-reviewing-p)
 	  (org-srs-review-rate-again)
-	(scroll-down-command)))
+	(scroll-up-command)))
 
 (use-package org-srs
   :demand t
@@ -2010,8 +2067,8 @@ The DWIM behaviour of this command is as follows:
   (defun dkj/agenda-split ()
 	(split-window-below))
   ;; special bindings
-  (global-set-key (kbd "<volume-up>") #'scroll-up-command)
-  (global-set-key (kbd "<volume-down>") #'scroll-down-command)
+  (global-set-key (kbd "<volume-down>") #'scroll-up-command)
+  (global-set-key (kbd "<volume-up>") #'scroll-down-command)
   (global-set-key (kbd "A-e") #'avy-goto-char-2)
   (global-set-key (kbd "A-d") #'delete-other-windows)
   (setq org-agenda-prefix-format
