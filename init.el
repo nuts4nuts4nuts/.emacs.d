@@ -1662,20 +1662,84 @@ operates on the current EPUB and refreshes the buffer."
                  (buffer-name shell-buffer)))))
 
   (defvar dkj/agent-shell-allowed-read-commands
-    '("grep" "rg" "ag" "git grep" "git status" "git diff" "git log"
-      "ls" "cat" "head" "tail" "wc" "which" "file")
+    '("grep" "egrep" "fgrep" "rg" "ag"
+      "git grep" "git status" "git diff" "git log"
+      "ls" "cat" "head" "tail" "wc" "which" "file"
+      "sort" "uniq" "cut" "true")
     "Read-only shell command prefixes auto-approved by `agent-shell'.")
 
+  (defun dkj/agent-shell--strip-quoted-safe-chars (s)
+    "Replace safely quoted substrings in S with placeholders.
+Return nil if S has unbalanced quotes or command substitution inside
+double quotes."
+    (let ((i 0)
+          (len (length s))
+          (out (list))
+          (ok t))
+      (while (and ok (< i len))
+        (let ((ch (aref s i)))
+          (cond
+           ;; Single-quoted string: everything is literal until the next '
+           ((eq ch ?')
+            (let ((end (string-search "'" s (1+ i))))
+              (if end
+                  (progn (push "''" out) (setq i (1+ end)))
+                (setq ok nil))))
+           ;; Double-quoted string: reject unescaped ` and $( / ${
+           ((eq ch ?\")
+            (let ((j (1+ i))
+                  (closed nil))
+              (while (and ok (not closed) (< j len))
+                (let ((c (aref s j)))
+                  (cond
+                   ((eq c ?\\) (setq j (+ j 2)))
+                   ((eq c ?\") (setq closed t) (setq j (1+ j)))
+                   ((eq c ?`) (setq ok nil))
+                   ((and (eq c ?$) (< (1+ j) len)
+                         (memq (aref s (1+ j)) '(?\( ?{)))
+                    (setq ok nil))
+                   (t (setq j (1+ j))))))
+              (if (and ok closed)
+                  (progn (push "\"\"" out) (setq i j))
+                (setq ok nil))))
+           ;; Backslash-escaped non-newline character outside quotes
+           ((and (eq ch ?\\) (< (1+ i) len)
+                 (not (memq (aref s (1+ i)) '(?\n ?\r))))
+            (push "X" out)
+            (setq i (+ i 2)))
+           (t
+            (push (char-to-string ch) out)
+            (setq i (1+ i))))))
+      (when ok
+        (apply #'concat (nreverse out)))))
+
+  (defun dkj/agent-shell--allowed-prefix-p (segment)
+    "Return non-nil if single command SEGMENT starts with an allowed read command."
+    (let ((trimmed (string-trim segment)))
+      (seq-some (lambda (prefix)
+                  (string-match-p
+                   (concat "\\`" (regexp-quote prefix) "\\(?:[ \t]\\|\\'\\)")
+                   trimmed))
+                dkj/agent-shell-allowed-read-commands)))
+
   (defun dkj/agent-shell--safe-read-command-p (cmd)
-    "Return non-nil if shell command CMD is a single allowlisted read command."
+    "Return non-nil if shell command CMD is an allowlisted read command/pipeline."
     (when (stringp cmd)
-      (let ((trimmed (string-trim cmd)))
-        (and (not (string-match-p "[;&|`$<>\n\r]" trimmed))
-             (seq-some (lambda (prefix)
-                         (string-match-p
-                          (concat "\\`" (regexp-quote prefix) "\\(?:[ \t]\\|\\'\\)")
-                          trimmed))
-                       dkj/agent-shell-allowed-read-commands)))))
+      (when-let* ((scrubbed (dkj/agent-shell--strip-quoted-safe-chars
+                             (string-trim cmd))))
+        ;; Strip benign stderr redirects and trailing `|| true`
+        (let* ((scrubbed (replace-regexp-in-string
+                          "[ \t]+2>[ \t]*/dev/null\\b" "" scrubbed))
+               (scrubbed (replace-regexp-in-string
+                          "[ \t]+2>&1\\b" "" scrubbed))
+               (scrubbed (replace-regexp-in-string
+                          "[ \t]+||[ \t]+true\\'" "" scrubbed)))
+          (and (not (string-match-p "[;&`$<>()\n\r]" scrubbed))
+               (not (string-match-p "||" scrubbed))
+               (let ((segments (split-string scrubbed "|" nil "[ \t]+")))
+                 (and segments
+                      (seq-every-p #'dkj/agent-shell--allowed-prefix-p
+                                   segments))))))))
 
   (defun dkj/agent-shell-allow-reads-responder (permission)
     "Auto-approve read/search tool calls and allowlisted read-only shell commands."
@@ -1748,17 +1812,23 @@ operates on the current EPUB and refreshes the buffer."
             nil)
           agent-shell-notifications-close-function #'ignore)))
 
-(defun dkj/org-good-or-scroll ()
-  (interactive)
-  (if (org-srs-reviewing-p)
-	  (org-srs-review-rate-good)
-	(scroll-down-command)))
+(defvar-keymap dkj/org-srs-review-keys-mode-map
+  :doc "Keymap active while reviewing with `org-srs'.")
 
-(defun dkj/org-again-or-scroll ()
-  (interactive)
-  (if (org-srs-reviewing-p)
-	  (org-srs-review-rate-again)
-	(scroll-up-command)))
+(define-minor-mode dkj/org-srs-review-keys-mode
+  "Enable conditional `org-srs' review bindings in `org-mode'."
+  :keymap dkj/org-srs-review-keys-mode-map)
+
+(defun dkj/org-srs-reviewing-filter (cmd)
+  "Return CMD only while `org-srs-reviewing-p' is non-nil."
+  (when (and (fboundp 'org-srs-reviewing-p)
+             (org-srs-reviewing-p))
+    cmd))
+
+(defun dkj/org-srs-bind-review-key (key cmd)
+  "Bind KEY to CMD while reviewing with `org-srs', else fall through."
+  (keymap-set dkj/org-srs-review-keys-mode-map key
+              `(menu-item "" ,cmd :filter dkj/org-srs-reviewing-filter)))
 
 (use-package org-srs
   :demand t
@@ -1772,15 +1842,15 @@ operates on the current EPUB and refreshes the buffer."
 		org-srs-item-cloze-visibility t)
   ;; Speed up reviewing
   (setq org-srs-review-cache-p t)
-  :hook (org-mode . org-srs-embed-overlay-mode)
-  :bind (:map org-mode-map
-			  ("C-c C-1" . org-srs-review-rate-good)
-			  ("C-c C-2" . org-srs-review-rate-again)
-			  ("C-c C-u" . org-srs-review-undo)
-			  ("C-c C-q" . org-srs-review-quit)
-			  ("C-c C-p" . org-srs-review-postpone)
-			  ("<volume-up>" . dkj/org-good-or-scroll)
-			  ("<volume-down>" . dkj/org-again-or-scroll)))
+  (dkj/org-srs-bind-review-key "C-c C-1"       #'org-srs-review-rate-good)
+  (dkj/org-srs-bind-review-key "C-c C-2"       #'org-srs-review-rate-again)
+  (dkj/org-srs-bind-review-key "C-c C-u"       #'org-srs-review-undo)
+  (dkj/org-srs-bind-review-key "C-c C-q"       #'org-srs-review-quit)
+  (dkj/org-srs-bind-review-key "C-c C-p"       #'org-srs-review-postpone)
+  (dkj/org-srs-bind-review-key "<volume-up>"   #'org-srs-review-rate-good)
+  (dkj/org-srs-bind-review-key "<volume-down>" #'org-srs-review-rate-again)
+  :hook ((org-mode . org-srs-embed-overlay-mode)
+         (org-mode . dkj/org-srs-review-keys-mode)))
 
 ;; Enable the header without enabling the whole UI
 (org-srs-ui-header-line-mode 1)
