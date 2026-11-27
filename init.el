@@ -1661,6 +1661,46 @@ operates on the current EPUB and refreshes the buffer."
                  (if dkj/agent-shell-yolo-mode "enabled" "disabled")
                  (buffer-name shell-buffer)))))
 
+  (defvar dkj/agent-shell-allowed-read-commands
+    '("grep" "rg" "ag" "git grep" "git status" "git diff" "git log"
+      "ls" "cat" "head" "tail" "wc" "which" "file")
+    "Read-only shell command prefixes auto-approved by `agent-shell'.")
+
+  (defun dkj/agent-shell--safe-read-command-p (cmd)
+    "Return non-nil if shell command CMD is a single allowlisted read command."
+    (when (stringp cmd)
+      (let ((trimmed (string-trim cmd)))
+        (and (not (string-match-p "[;&|`$<>\n\r]" trimmed))
+             (seq-some (lambda (prefix)
+                         (string-match-p
+                          (concat "\\`" (regexp-quote prefix) "\\(?:[ \t]\\|\\'\\)")
+                          trimmed))
+                       dkj/agent-shell-allowed-read-commands)))))
+
+  (defun dkj/agent-shell-allow-reads-responder (permission)
+    "Auto-approve read/search tool calls and allowlisted read-only shell commands."
+    (let* ((tool-call (map-elt permission :tool-call))
+           (kind (map-elt tool-call :kind))
+           (cmd (or (map-elt tool-call :command)
+                    (agent-shell--raw-input-command (map-elt tool-call :raw-input))
+                    (map-elt tool-call :title))))
+      (when (or (member kind '("read" "search"))
+                (and (equal kind "execute")
+                     (dkj/agent-shell--safe-read-command-p cmd)))
+        (when-let* ((options (map-elt permission :options))
+                    (choice (or (seq-find (lambda (opt)
+                                            (equal (map-elt opt :kind) "allow_once"))
+                                          options)
+                                (seq-find (lambda (opt)
+                                            (equal (map-elt opt :kind) "allow_always"))
+                                          options))))
+          (funcall (map-elt permission :respond)
+                   (map-elt choice :option-id))
+          t))))
+
+  (setq agent-shell-permission-responder-function
+        #'dkj/agent-shell-allow-reads-responder)
+
   (keymap-set agent-shell-mode-map "C-c C-y" #'dkj/agent-shell-toggle-yolo)
   (with-eval-after-load 'agent-shell-viewport
     (keymap-set agent-shell-viewport-view-mode-map "C-c C-y" #'dkj/agent-shell-toggle-yolo)
@@ -1734,13 +1774,11 @@ operates on the current EPUB and refreshes the buffer."
   (setq org-srs-review-cache-p t)
   :hook (org-mode . org-srs-embed-overlay-mode)
   :bind (:map org-mode-map
-			  ("C-c 1" . org-srs-review-rate-good)
 			  ("C-c C-1" . org-srs-review-rate-good)
-			  ("C-c 2" . org-srs-review-rate-again)
 			  ("C-c C-2" . org-srs-review-rate-again)
-			  ("C-c u" . org-srs-review-undo)
-			  ("C-c q" . org-srs-review-quit)
-			  ("C-c p" . org-srs-review-postpone)
+			  ("C-c C-u" . org-srs-review-undo)
+			  ("C-c C-q" . org-srs-review-quit)
+			  ("C-c C-p" . org-srs-review-postpone)
 			  ("<volume-up>" . dkj/org-good-or-scroll)
 			  ("<volume-down>" . dkj/org-again-or-scroll)))
 
@@ -2069,8 +2107,6 @@ The DWIM behaviour of this command is as follows:
   ;; special bindings
   (global-set-key (kbd "<volume-down>") #'scroll-up-command)
   (global-set-key (kbd "<volume-up>") #'scroll-down-command)
-  (global-set-key (kbd "A-e") #'avy-goto-char-2)
-  (global-set-key (kbd "A-d") #'delete-other-windows)
   (setq org-agenda-prefix-format
 		'((agenda . "%?-12t% s")
 		  (todo . "")
