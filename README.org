@@ -2671,7 +2671,7 @@ The DWIM behaviour of this command is as follows:
 		(face-spec-recalc 'mode-line-active frame)
 		(face-spec-recalc 'mode-line-inactive frame))
 	  (hl-line-mode -1)
-	  (setq cursor-type '(bar . 5)))))
+	  (setq cursor-type 'bar))))
 (add-hook 'post-command-hook #'dkj/apply-god-mode-visuals)
 
 (defun dkj/sync-god-text-conversion ()
