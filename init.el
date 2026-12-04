@@ -956,12 +956,16 @@ ITEMS is a list of item definitions, where each definition is:
 
 (use-package auto-package-update
   :custom
+  (package-install-upgrade-built-in t)
   (auto-package-update-interval 7)
   (auto-package-update-prompt-before-update t)
   (auto-package-update-hide-results t)
   :config
   (auto-package-update-maybe)
   (auto-package-update-at-time "09:00"))
+
+(use-package tramp
+    :ensure t)
 
 ;; Manual which-key
 (setq which-key-show-early-on-C-h t
@@ -1506,6 +1510,11 @@ operates on the current EPUB and refreshes the buffer."
 (use-package ghostel
   :ensure t)
 
+;; temp ghostel TRAMP fix until TRAMP fixes itself
+(define-advice ghostel-create (:around (orig-fn &rest args) disable-tramp-direct-async)
+  (cl-letf (((symbol-function 'tramp-direct-async-process-p) #'ignore))
+    (apply orig-fn args)))
+
 ;; Make system notifications work from ghostel on macos and android
 (use-package alert
       :ensure t
@@ -1633,6 +1642,9 @@ operates on the current EPUB and refreshes the buffer."
 
 (use-package agent-shell
   :ensure t
+  :custom
+  (agent-shell-session-restore-verbosity 'first-last)
+  (agent-shell-session-fork-restore-history t)
   :config
   ;; `system-sleep' requires D-Bus/logind, which isn't available on Android.
   (when (eq system-type 'android)
