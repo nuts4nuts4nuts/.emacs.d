@@ -1643,7 +1643,7 @@ operates on the current EPUB and refreshes the buffer."
 (use-package agent-shell
   :ensure t
   :custom
-  (agent-shell-session-restore-verbosity 'first-last)
+  (agent-shell-session-restore-verbosity 'full)
   (agent-shell-session-fork-restore-history t)
   :config
   ;; `system-sleep' requires D-Bus/logind, which isn't available on Android.

@@ -1207,6 +1207,9 @@ You can also use ~M-x auto-package-update-now~ to update right now!
 #+end_src
 
 *** TRAMP
+:PROPERTIES:
+:ID:       df7f0b42-c929-453c-a3c2-edaa53404d09
+:END:
 Built in, but I want a newer version.
 
 #+begin_src emacs-lisp
@@ -2222,7 +2225,7 @@ Agentic IDE experience for Emacs?
 (use-package agent-shell
   :ensure t
   :custom
-  (agent-shell-session-restore-verbosity 'first-last)
+  (agent-shell-session-restore-verbosity 'full)
   (agent-shell-session-fork-restore-history t)
   :config
   ;; `system-sleep' requires D-Bus/logind, which isn't available on Android.
