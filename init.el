@@ -1829,11 +1829,13 @@ double quotes."
 
 (define-minor-mode dkj/org-srs-review-keys-mode
   "Enable conditional `org-srs' review bindings in `org-mode'."
+  :global t
   :keymap dkj/org-srs-review-keys-mode-map)
 
 (defun dkj/org-srs-reviewing-filter (cmd)
-  "Return CMD only while `org-srs-reviewing-p' is non-nil."
-  (when (and (fboundp 'org-srs-reviewing-p)
+  "Return CMD only while reviewing with `org-srs' in an `org-mode' buffer."
+  (when (and (derived-mode-p 'org-mode)
+             (fboundp 'org-srs-reviewing-p)
              (org-srs-reviewing-p))
     cmd))
 
@@ -1861,8 +1863,8 @@ double quotes."
   (dkj/org-srs-bind-review-key "C-c C-p"       #'org-srs-review-postpone)
   (dkj/org-srs-bind-review-key "<volume-up>"   #'org-srs-review-rate-good)
   (dkj/org-srs-bind-review-key "<volume-down>" #'org-srs-review-rate-again)
-  :hook ((org-mode . org-srs-embed-overlay-mode)
-         (org-mode . dkj/org-srs-review-keys-mode)))
+  (dkj/org-srs-review-keys-mode 1)
+  :hook (org-mode . org-srs-embed-overlay-mode))
 
 ;; Enable the header without enabling the whole UI
 (org-srs-ui-header-line-mode 1)
