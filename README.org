@@ -1695,30 +1695,6 @@ Tetris, man...
   (define-key tetris-mode-map (kbd "x") #'tetris-rotate-prev)
   (define-key tetris-mode-map (kbd "<up>") #'tetris-move-bottom))
 #+end_src
-
-*** org-noter
-:PROPERTIES:
-:ID:       BAB2BA75-CD90-4DAE-B951-AC4EDD7DE5C4
-:END:
-Take synched org notes on documents in Emacs!
-
-#+begin_src emacs-lisp
-(use-package org-noter
-  :config
-  (setq org-noter-highlight-selected-text t
-		org-noter-max-short-selected-text-length 0
-		org-noter-swap-window t))
-
-(defun dkj/mobile-org-noter ()
-  "Call org-noter in a way that sets everything up perfectly for mobile device usage."
-  (interactive)
-  (let* ((org-noter-notes-window-location 'vertical-split)
-		 (org-noter-doc-split-fraction '(0.2 . 0.8)))
-	(when (equal major-mode 'org-agenda-mode)
-	  (org-agenda-switch-to))
-	(org-noter)))
-#+end_src
-
 *** doc-view
 :PROPERTIES:
 :ID:       63457bc2-0d01-4566-92f5-f615992a74b1
@@ -1737,14 +1713,398 @@ For when pdf-tools is not available
 :PROPERTIES:
 :ID:       8D3BF8DE-F4B7-4E1C-8575-DC7E93245EB2
 :END:
-For reading pdfs in Emacs! Useful with org-noter.
+For reading and annotating PDFs in Emacs (standalone or with =org-noter=), with cross-device progress saving in =~/org/pdf-places=, word-snapped highlighting, auto-saved annotations, and mobile bindings/toolbar.
 
 #+begin_src emacs-lisp
+(defcustom dkj/pdf-save-place-file
+  (expand-file-name "pdf-places" org-directory)
+  "File storing last-visited page numbers for PDF files (like `nov-places')."
+  :type 'file
+  :group 'pdf-view)
+
+(defvar-local dkj/pdf--place-restored nil
+  "Non-nil once `dkj/pdf-restore-place' has run for this PDF buffer.")
+
+(defun dkj/pdf-place-key (&optional file)
+  "Return a portable key for PDF FILE across Android and desktop."
+  (let* ((file-abs (expand-file-name (or file buffer-file-name)))
+         (org-dir (file-name-as-directory (expand-file-name org-directory)))
+         (file-true (file-truename file-abs))
+         (org-dir-true (file-name-as-directory (file-truename org-dir))))
+    (cond
+     ((string-prefix-p org-dir file-abs)
+      (file-relative-name file-abs org-dir))
+     ((string-prefix-p org-dir-true file-true)
+      (file-relative-name file-true org-dir-true))
+     (t
+      (abbreviate-file-name file-abs)))))
+
+(defun dkj/pdf-read-places ()
+  "Read the saved PDF places alist from `dkj/pdf-save-place-file'."
+  (when (file-readable-p dkj/pdf-save-place-file)
+    (condition-case nil
+        (with-temp-buffer
+          (insert-file-contents dkj/pdf-save-place-file)
+          (read (current-buffer)))
+      (error nil))))
+
+(defun dkj/pdf-write-places (places)
+  "Write PLACES alist to `dkj/pdf-save-place-file'."
+  (make-directory (file-name-directory dkj/pdf-save-place-file) t)
+  (let ((print-length nil)
+        (print-level nil))
+    (with-temp-file dkj/pdf-save-place-file
+      (prin1 places (current-buffer))
+      (insert "\n"))))
+
+(defun dkj/pdf-save-place ()
+  "Save the current PDF page to `dkj/pdf-save-place-file'."
+  (when (and (derived-mode-p 'pdf-view-mode)
+             dkj/pdf--place-restored
+             buffer-file-name)
+    (let ((page (pdf-view-current-page)))
+      (when (and (integerp page) (> page 0))
+        (let* ((key (dkj/pdf-place-key buffer-file-name))
+               (places (dkj/pdf-read-places))
+               (entry (assoc key places)))
+          (unless (and entry (eql (cdr entry) page))
+            (if entry
+                (setcdr entry page)
+              (push (cons key page) places))
+            (dkj/pdf-write-places places)))))))
+
+(defun dkj/pdf-restore-place ()
+  "Restore the last-visited page for the current PDF from `dkj/pdf-save-place-file'."
+  (when (and (derived-mode-p 'pdf-view-mode)
+             buffer-file-name
+             (not dkj/pdf--place-restored))
+    (let* ((key (dkj/pdf-place-key buffer-file-name))
+           (page (cdr (assoc key (dkj/pdf-read-places)))))
+      (when (and (integerp page)
+                 (> page 1)
+                 (<= page (pdf-cache-number-of-pages)))
+        (pdf-view-goto-page page)))
+    (setq dkj/pdf--place-restored t)))
+
+(defun dkj/pdf-annot-auto-save (_fn)
+  "Auto-save the PDF buffer after an annotation is added, edited, or deleted."
+  (when (and (derived-mode-p 'pdf-view-mode)
+             buffer-file-name
+             (file-writable-p buffer-file-name)
+             (buffer-modified-p))
+    (save-buffer)))
+
+(defun dkj/pdf-view-setup ()
+  "Configure per-buffer progress tracking and annotation auto-save for PDFs."
+  (dkj/pdf-restore-place)
+  (add-hook 'pdf-view-after-change-page-hook #'dkj/pdf-save-place nil t)
+  (add-hook 'kill-buffer-hook #'dkj/pdf-save-place nil t)
+  (add-hook 'pdf-annot-modified-functions #'dkj/pdf-annot-auto-save 90 t))
+
+(defun dkj/pdf-scroll-up (&optional arg)
+  "Scroll PDF down (forward) and persist reading progress."
+  (interactive "P")
+  (pdf-view-scroll-up-or-next-page arg)
+  (dkj/pdf-save-place))
+
+(defun dkj/pdf-scroll-down (&optional arg)
+  "Scroll PDF up (backward) and persist reading progress."
+  (interactive "P")
+  (pdf-view-scroll-down-or-previous-page arg)
+  (dkj/pdf-save-place))
+
+(defcustom dkj/pdf-crop-rectangle-into-notes t
+  "When non-nil, crop rectangular PDF highlights into PNG clips in `org-noter' notes."
+  :type 'boolean
+  :group 'pdf-view)
+
+(defcustom dkj/pdf-crop-directory
+  (expand-file-name "assets/images/pdf-clips" org-directory)
+  "Directory where cropped PDF rectangle snapshots are saved."
+  :type 'directory
+  :group 'pdf-view)
+
+(defcustom dkj/pdf-crop-dpi 150
+  "DPI used by `pdftoppm' when cropping rectangular PDF panels/diagrams."
+  :type 'integer
+  :group 'pdf-view)
+
+(defvar-local dkj/pdf-rectangle-mode nil
+  "When non-nil, touch selection in `pdf-view-mode' draws rectangles instead of text.")
+
+(defvar-local dkj/pdf--page-text-cache nil
+  "Buffer-local alist caching (PAGE . HAS-TEXT-P) for image-only page detection.")
+
+(defun dkj/pdf-page-has-text-p (&optional page)
+  "Return non-nil if PDF PAGE (default current page) contains embedded text."
+  (let* ((pg (or page (pdf-view-current-page)))
+         (cached (assoc pg dkj/pdf--page-text-cache)))
+    (if cached
+        (cdr cached)
+      (let* ((txt (condition-case nil
+                      (pdf-info-gettext pg '(0 0 1 1))
+                    (error "")))
+             (has-text (and (stringp txt)
+                            (not (string-empty-p (string-trim txt))))))
+        (push (cons pg has-text) dkj/pdf--page-text-cache)
+        has-text))))
+
+(defun dkj/pdf-use-rectangle-p (&optional page)
+  "Return non-nil if PAGE should use rectangle selection (manual or image-only)."
+  (or dkj/pdf-rectangle-mode
+      (not (dkj/pdf-page-has-text-p page))))
+
+(defun dkj/pdf-toggle-rectangle-mode ()
+  "Toggle rectangular (non-text) box selection in the current PDF buffer."
+  (interactive)
+  (setq dkj/pdf-rectangle-mode (not dkj/pdf-rectangle-mode))
+  (pdf-view-deactivate-region)
+  (message "PDF selection: %s"
+           (if dkj/pdf-rectangle-mode
+               "rectangle (box)"
+             "text (auto-box on image-only pages)")))
+
+(defun dkj/pdf-crop-region-to-png (pdf-file page edges &optional out-dir dpi)
+  "Crop relative rectangle EDGES (X0 Y0 X1 Y1) on PAGE of PDF-FILE to a PNG.
+Uses `pdftoppm' and returns the created PNG path, or nil on failure."
+  (when (and pdf-file
+             (file-exists-p pdf-file)
+             (executable-find "pdftoppm")
+             (listp edges)
+             (= (length edges) 4))
+    (let* ((dpi (or dpi dkj/pdf-crop-dpi))
+           (out-dir (expand-file-name (or out-dir dkj/pdf-crop-directory)))
+           (pagesize (pdf-info-pagesize page pdf-file))
+           (full-w (* (car pagesize) (/ (float dpi) 72.0)))
+           (full-h (* (cdr pagesize) (/ (float dpi) 72.0)))
+           (x0 (min (nth 0 edges) (nth 2 edges)))
+           (y0 (min (nth 1 edges) (nth 3 edges)))
+           (x1 (max (nth 0 edges) (nth 2 edges)))
+           (y1 (max (nth 1 edges) (nth 3 edges)))
+           (px (max 0 (round (* x0 full-w))))
+           (py (max 0 (round (* y0 full-h))))
+           (pw (max 1 (round (* (- x1 x0) full-w))))
+           (ph (max 1 (round (* (- y1 y0) full-h))))
+           (slug (replace-regexp-in-string
+                  "[^[:alnum:]_-]+" "-"
+                  (downcase (file-name-base pdf-file))))
+           (slug (substring slug 0 (min 40 (length slug))))
+           (stamp (format-time-string "%Y%m%dT%H%M%S"))
+           (base (expand-file-name
+                  (format "%s--%s-p%d" stamp slug page)
+                  out-dir))
+           (prefix base)
+           (suffix 2)
+           (png-file (concat prefix ".png")))
+      (make-directory out-dir t)
+      (while (file-exists-p png-file)
+        (setq prefix (format "%s-%d" base suffix)
+              png-file (concat prefix ".png")
+              suffix (1+ suffix)))
+      (let ((base-args (list "-png" "-singlefile"
+                             "-r" (number-to-string dpi)
+                             "-f" (number-to-string page)
+                             "-l" (number-to-string page)
+                             "-x" (number-to-string px)
+                             "-y" (number-to-string py)
+                             "-W" (number-to-string pw)
+                             "-H" (number-to-string ph)
+                             (expand-file-name pdf-file)
+                             prefix)))
+        (when (or (zerop (apply #'call-process "pdftoppm" nil nil nil
+                                "-hide-annotations" base-args))
+                  (zerop (apply #'call-process "pdftoppm" nil nil nil
+                                base-args)))
+          (and (file-exists-p png-file) png-file))))))
+
+(defun dkj/pdf-quick-highlight (&optional highlight-only)
+  "Highlight the active PDF selection, clear the region, and save the PDF.
+Inside an active `org-noter' session (unless HIGHLIGHT-ONLY prefix arg is
+given), also capture the highlighted quote into the notes buffer without
+prompting for a title."
+  (interactive "P")
+  (unless (pdf-view-active-region-p)
+    (user-error "Select text or a region in the PDF first"))
+  (if (and (not highlight-only)
+           (bound-and-true-p org-noter--session)
+           (fboundp 'org-noter-insert-note))
+      (let ((org-noter-insert-note-no-questions t)
+            (org-noter-highlight-selected-text t))
+        (org-noter-insert-note))
+    (pdf-annot-add-highlight-markup-annotation (pdf-view-active-region t))
+    (when (and buffer-file-name (buffer-modified-p))
+      (save-buffer))))
+
+(defconst dkj/pdf--ignored-touch-prefixes
+  '(mode-line tab-line nil vertical-line header-line tool-bar tab-bar
+    left-fringe right-fringe left-margin right-margin
+    right-divider bottom-divider)
+  "Virtual area prefix symbols that Emacs emits before touch events near edges.")
+
+(defun dkj/pdf--annot-near-posn (posn &optional pad)
+  "Return a PDF annotation at POSN, falling back to a small touch tolerance PAD."
+  (when (and (posnp posn)
+             (windowp (posn-window posn))
+             (posn-image posn))
+    (or (pdf-annot-at-position posn)
+        (with-selected-window (posn-window posn)
+          (let* ((xy (posn-object-x-y posn))
+                 (size (pdf-view-image-size))
+                 (rx (/ (car xy) (float (car size))))
+                 (ry (/ (cdr xy) (float (cdr size))))
+                 (tol (or pad 0.015)))
+            (cl-some
+             (lambda (a)
+               (and (cl-some
+                     (lambda (e)
+                       (and (>= rx (- (nth 0 e) tol))
+                            (<= rx (+ (nth 2 e) tol))
+                            (>= ry (- (nth 1 e) tol))
+                            (<= ry (+ (nth 3 e) tol))))
+                     (pdf-annot-get-display-edges a))
+                    a))
+             (pdf-annot-getannots (pdf-view-current-page))))))))
+
+(defun dkj/pdf-delete-highlight ()
+  "Prompt to tap or click a PDF highlight/annotation and delete it.
+Works with both Android touchscreens (`touchscreen-begin') and mouse clicks."
+  (interactive)
+  (let* ((disable-inhibit-text-conversion t)
+         (posn nil)
+         (done nil))
+    (while (not done)
+      (let ((ev (read-event "Tap or click a highlight to delete (C-g to cancel)...")))
+        (cond
+         ((memq ev dkj/pdf--ignored-touch-prefixes)
+          nil)
+         ((eq (car-safe ev) 'touchscreen-begin)
+          (let ((touch-id (caadr ev)))
+            (setq posn (cdadr ev))
+            ;; Consume the matching lift so releasing doesn't start a selection
+            (let ((lifting t))
+              (while lifting
+                (let ((ev2 (read-event nil)))
+                  (cond
+                   ((and (eq (car-safe ev2) 'touchscreen-end)
+                         (eq (caadr ev2) touch-id))
+                    (setq lifting nil))
+                   ((or (memq (car-safe ev2) '(touchscreen-update text-conversion))
+                        (memq ev2 dkj/pdf--ignored-touch-prefixes))
+                    nil)
+                   (t
+                    (setq lifting nil)))))))
+          (setq done t))
+         ((and (mouse-event-p ev)
+               (equal (event-modifiers ev) '(down)))
+          (setq posn (event-start ev))
+          ;; Consume matching button release
+          (read-event nil)
+          (setq done t))
+         ((mouse-event-p ev)
+          (setq posn (event-start ev)
+                done t))
+         ((memq (car-safe ev) '(touchscreen-update touchscreen-end text-conversion
+                                switch-frame focus-in focus-out mouse-movement))
+          nil)
+         (t
+          (setq done t)))))
+    (if (not posn)
+        (message "Cancelled")
+      (if-let ((annot (dkj/pdf--annot-near-posn posn)))
+          (progn
+            (pdf-annot-delete annot)
+            (when (and buffer-file-name (buffer-modified-p))
+              (save-buffer))
+            (message "Highlight deleted"))
+        (message "No highlight at that position")))))
+
+(defun dkj/pdf-exit-session ()
+  "Save reading progress and annotations, then exit the current PDF session."
+  (interactive)
+  (when (derived-mode-p 'pdf-view-mode)
+    (dkj/pdf-save-place)
+    (when (and buffer-file-name (buffer-modified-p))
+      (save-buffer)))
+  (if (and (bound-and-true-p org-noter--session)
+           (fboundp 'org-noter-kill-session))
+      (progn
+        (when-let ((notes-buf (ignore-errors (org-noter--session-notes-buffer org-noter--session))))
+          (when (buffer-live-p notes-buf)
+            (with-current-buffer (or (buffer-base-buffer notes-buf) notes-buf)
+              (when (and buffer-file-name (buffer-modified-p))
+                (save-buffer)))))
+        (org-noter-kill-session org-noter--session))
+    (kill-current-buffer)))
+
 (when (display-graphic-p)
   (use-package pdf-tools
-	:ensure t
-	:init
-	(pdf-tools-install)))
+    :ensure t
+    :init
+    (pdf-tools-install)))
+
+(with-eval-after-load 'pdf-view
+  (setq-default pdf-view-display-size 'fit-width)
+  ;; Android Emacs already renders in physical pixels; enabling scaling there
+  ;; oversamples 2x (4x pixels) and slows down live drag highlighting.
+  (setq pdf-view-selection-style 'word
+        pdf-view-use-scaling (not (eq system-type 'android)))
+  (define-key pdf-view-mode-map (kbd "<volume-down>") #'dkj/pdf-scroll-up)
+  (define-key pdf-view-mode-map (kbd "<volume-up>") #'dkj/pdf-scroll-down)
+  (define-key pdf-view-mode-map (kbd "h") #'dkj/pdf-quick-highlight)
+  (define-key pdf-view-mode-map (kbd "H") #'dkj/pdf-delete-highlight)
+  (define-key pdf-view-mode-map (kbd "r") #'dkj/pdf-toggle-rectangle-mode)
+  (add-hook 'pdf-view-mode-hook #'dkj/pdf-view-setup))
+
+(with-eval-after-load 'pdf-annot
+  (setq pdf-annot-activate-created-annotations nil
+        pdf-annot-default-annotation-properties
+        '((t (label . "David"))
+          (text (icon . "Note") (color . "#ffe680"))
+          (highlight (color . "#ffe680"))
+          (underline (color . "#268bd2"))
+          (squiggly (color . "#d33682"))
+          (strike-out (color . "#dc322f")))))
+
+;; Dedicated compact toolbar for PDFs.
+;; `pdf-view-mode' sets buffer-local `image-scaling-factor' to 1 so PDF pages
+;; aren't rescaled, which also shrinks `:scale default' toolbar icons on HiDPI
+;; screens.  Resolve each button's icon using the global `image-scaling-factor'
+;; instead so PDF toolbar buttons match the normal size.
+(defun dkj/pdf-tool-bar-image (icon)
+  "Return a toolbar image spec for ICON scaled by global `image-scaling-factor'."
+  (let* ((base (eval (tool-bar--image-expression icon)))
+         (scale (image-compute-scaling-factor
+                 (default-value 'image-scaling-factor))))
+    (when base
+      (let ((copy (copy-sequence base)))
+        (setcdr copy (plist-put (cdr copy) :scale scale))
+        copy))))
+
+(defvar dkj/pdf-view-mode-tool-bar-map nil
+  "Custom compact tool bar map for `pdf-view-mode' with HiDPI-scaled icons.")
+
+(setq dkj/pdf-view-mode-tool-bar-map
+      (let ((map (make-sparse-keymap)))
+        (dolist (spec '(("exit"      dkj/pdf-exit-session          pdf-quit-btn        "Save and exit PDF session" "Exit")
+                        ("last-page" dkj/pdf-scroll-down           pdf-scroll-down-btn "Previous page"             "Prev")
+                        ("next-page" dkj/pdf-scroll-up             pdf-scroll-up-btn   "Next page"                 "Next")
+                        ("index"     dkj/pdf-quick-highlight       pdf-highlight-btn   "Highlight selection"       "Mark")
+                        ("delete"    dkj/pdf-delete-highlight      pdf-unhighlight-btn "Tap highlight to delete"   "Unmark")
+                        ("zoom-in"   pdf-view-fit-width-to-window  pdf-fit-width-btn   "Fit page width"            "Fit")
+                        ("home"      dkj/open-agenda-main-one-window pdf-agenda-btn    "Full screen agenda"        "Agenda")))
+          (pcase-let ((`(,icon ,fn ,key ,help ,label) spec))
+            (define-key-after map (vector key)
+              `(menu-item ,label ,fn
+                          :image (dkj/pdf-tool-bar-image ,icon)
+                          :help ,help
+                          :label ,label))))
+        map))
+
+(defun dkj/setup-tool-bar-for-pdf-view-mode ()
+  "Enable the custom compact tool bar map in `pdf-view-mode'."
+  (setq-local tool-bar-map dkj/pdf-view-mode-tool-bar-map))
+
+(add-hook 'pdf-view-mode-hook #'dkj/setup-tool-bar-for-pdf-view-mode)
 #+end_src
 *** nov.el
 :PROPERTIES:
@@ -2025,6 +2385,289 @@ operates on the current EPUB and refreshes the buffer."
       (unless in-nov-p
         (when (file-directory-p work-dir)
           (delete-directory work-dir t))))))
+#+end_src
+
+*** org-noter
+:PROPERTIES:
+:ID:       BAB2BA75-CD90-4DAE-B951-AC4EDD7DE5C4
+:END:
+Take synched org notes on documents in Emacs!
+
+#+begin_src emacs-lisp
+(defun dkj/org-noter-pdf-get-selected-text (orig-fn mode)
+  "Skip OCR/text extraction when highlighting a non-text rectangle in a PDF."
+  (unless (and (eq mode 'pdf-view-mode)
+               (bound-and-true-p pdf-view--have-rectangle-region))
+    (funcall orig-fn mode)))
+
+(defun dkj/org-noter-pdf-highlight-location (mode _precise-location)
+  "Highlight the active PDF region, deactivate it, and auto-save the PDF.
+When the selection is a rectangle (e.g. a comic panel or diagram) and
+`dkj/pdf-crop-rectangle-into-notes' is non-nil, also crop the panel to a
+PNG under `dkj/pdf-crop-directory' and embed an Org file link in the note."
+  (when (and (memq mode '(doc-view-mode pdf-view-mode))
+             (pdf-view-active-region-p))
+    (let* ((rect-p (bound-and-true-p pdf-view--have-rectangle-region))
+           (region (pdf-view-active-region t))
+           (page (car region))
+           (edges (cadr region))
+           (pdf-file buffer-file-name)
+           (session (bound-and-true-p org-noter--session))
+           ;; Crop BEFORE adding/saving the highlight annotation so the panel
+           ;; PNG is never tinted by the highlight overlay.
+           (png (when (and rect-p
+                           dkj/pdf-crop-rectangle-into-notes
+                           session
+                           edges)
+                  (dkj/pdf-crop-region-to-png pdf-file page edges))))
+      (let ((pdf-view--have-rectangle-region rect-p))
+        (pdf-annot-add-highlight-markup-annotation region))
+      (when (and pdf-file (buffer-modified-p))
+        (save-buffer))
+      (when png
+        (let ((notes-buf (ignore-errors (org-noter--session-notes-buffer session))))
+          (when (buffer-live-p notes-buf)
+            (with-current-buffer notes-buf
+              (let* ((base-buf (or (buffer-base-buffer) (current-buffer)))
+                     (notes-dir (file-name-directory
+                                 (or (buffer-file-name base-buf)
+                                     (expand-file-name "consume.org" org-directory))))
+                     (rel (if (string-prefix-p (file-name-as-directory notes-dir) png)
+                              (file-relative-name png notes-dir)
+                            (abbreviate-file-name png))))
+                (let ((meta-end (save-excursion
+                                  (org-back-to-heading t)
+                                  (org-end-of-meta-data t)
+                                  (point))))
+                  (when (< (point) meta-end)
+                    (goto-char meta-end)))
+                (unless (bolp) (insert "\n"))
+                (insert (format "[[file:%s]]\n" rel))
+                (with-current-buffer base-buf
+                  (when (and buffer-file-name (buffer-modified-p))
+                    (save-buffer)))
+                (when (bound-and-true-p org-inline-image-overlays)
+                  (org-display-inline-images nil t))))))))))
+
+(defface dkj/nov-noter-highlight-face
+  '((t :background "#ffe680" :foreground "black"))
+  "Face for rendering `org-noter' quotes highlighted in `nov-mode'."
+  :group 'nov)
+
+(defcustom dkj/nov-noter-notes-file
+  (expand-file-name "consume.org" (or (bound-and-true-p org-directory) "~/org"))
+  "Fallback Org notes file scanned for EPUB highlights outside an `org-noter' session."
+  :type 'file
+  :group 'nov)
+
+(defun dkj/nov--parse-noter-page (value)
+  "Parse an `org-noter' :NOTER_PAGE: VALUE for `nov-mode' into (CHAPTER . POS)."
+  (let ((parsed (ignore-errors (car (read-from-string value)))))
+    (cond
+     ((integerp parsed) (cons parsed nil))
+     ((and (consp parsed) (integerp (car parsed)))
+      (cons (car parsed)
+            (cond
+             ((integerp (cdr parsed)) (cdr parsed))
+             ((and (consp (cdr parsed)) (integerp (cadr parsed))) (cadr parsed))
+             (t nil))))
+     (t nil))))
+
+(defun dkj/nov--collect-noter-quotes-in-region (beg end target-chapter)
+  "Collect (APPROX-POS . QUOTE-TEXT) entries for TARGET-CHAPTER between BEG and END."
+  (let ((case-fold-search t)
+        quotes)
+    (save-excursion
+      (goto-char beg)
+      (while (re-search-forward "^[ \t]*:NOTER_PAGE:[ \t]+\\(.+\\)$" end t)
+        (let* ((page-info (dkj/nov--parse-noter-page (string-trim (match-string-no-properties 1))))
+               (chapter (car page-info))
+               (approx-pos (cdr page-info)))
+          (when (eql chapter target-chapter)
+            (let ((body-start (or (and (re-search-forward "^[ \t]*:END:[ \t]*$" end t)
+                                       (line-beginning-position 2))
+                                  (line-beginning-position 2)))
+                  (body-end (save-excursion
+                              (if (re-search-forward "^\\*+ " end t)
+                                  (match-beginning 0)
+                                end))))
+              (save-excursion
+                (goto-char body-start)
+                (while (re-search-forward
+                        "^[ \t]*#\\+begin_quote[ \t]*\n\\(\\(?:.\\|\n\\)*?\\)\n[ \t]*#\\+end_quote[ \t]*$"
+                        body-end t)
+                  (let ((text (string-trim (match-string-no-properties 1))))
+                    (unless (string-empty-p text)
+                      (push (cons approx-pos text) quotes))))
+                (goto-char body-start)
+                (while (re-search-forward "``\\([^\n]+?\\)''" body-end t)
+                  (let ((text (string-trim (match-string-no-properties 1))))
+                    (unless (string-empty-p text)
+                      (push (cons approx-pos text) quotes))))))))))
+    (nreverse quotes)))
+
+(defun dkj/nov--collect-noter-quotes (epub-file chapter)
+  "Return `org-noter' quotes for EPUB-FILE on CHAPTER.
+Uses the active `org-noter' notes buffer when in a session, falling back to
+`dkj/nov-noter-notes-file' when viewing the EPUB directly."
+  (let ((session (bound-and-true-p org-noter--session)))
+    (if (and session
+             (fboundp 'org-noter--session-notes-buffer)
+             (buffer-live-p (org-noter--session-notes-buffer session)))
+        (with-current-buffer (org-noter--session-notes-buffer session)
+          (dkj/nov--collect-noter-quotes-in-region (point-min) (point-max) chapter))
+      (when (and epub-file
+                 (file-exists-p epub-file)
+                 dkj/nov-noter-notes-file
+                 (file-exists-p dkj/nov-noter-notes-file))
+        (let* ((target-true (file-truename epub-file))
+               (target-base (file-name-nondirectory epub-file))
+               (notes-file (expand-file-name dkj/nov-noter-notes-file))
+               (notes-dir (file-name-directory notes-file))
+               (visiting (find-buffer-visiting notes-file))
+               (scan
+                (lambda ()
+                  (let ((case-fold-search t)
+                        result)
+                    (save-excursion
+                      (save-restriction
+                        (widen)
+                        (goto-char (point-min))
+                        (while (re-search-forward
+                                "^[ \t]*:NOTER_DOCUMENT:[ \t]+\\(.+\\)$" nil t)
+                          (let ((doc (string-trim (match-string-no-properties 1))))
+                            (when (string= (file-name-nondirectory doc) target-base)
+                              (let ((resolved (ignore-errors
+                                                (file-truename (expand-file-name doc notes-dir)))))
+                                (when (and resolved (string= resolved target-true))
+                                  (save-excursion
+                                    (when (re-search-backward "^\\(\\*+\\) " nil t)
+                                      (let* ((lvl (length (match-string 1)))
+                                             (root-beg (match-beginning 0))
+                                             (root-end (save-excursion
+                                                         (forward-line 1)
+                                                         (if (re-search-forward
+                                                              (format "^\\*\\{1,%d\\} " lvl)
+                                                              nil t)
+                                                             (match-beginning 0)
+                                                           (point-max)))))
+                                        (setq result
+                                              (nconc result
+                                                     (dkj/nov--collect-noter-quotes-in-region
+                                                      root-beg root-end chapter)))))))))))))
+                    result))))
+          (if visiting
+              (with-current-buffer visiting (funcall scan))
+            (with-temp-buffer
+              (insert-file-contents notes-file)
+              (funcall scan))))))))
+
+(defun dkj/nov--find-quote-span (quote-text &optional approx-pos)
+  "Find (BEG . END) for QUOTE-TEXT in the current buffer, ignoring line-wrap diffs.
+When multiple matches exist, pick the one closest to APPROX-POS."
+  (let* ((tokens (split-string quote-text "[[:space:]]+" t))
+         (count (length tokens))
+         matches)
+    (when (> count 0)
+      (save-excursion
+        (let ((case-fold-search nil))
+          (if (<= count 80)
+              (let ((rx (mapconcat #'regexp-quote tokens "[[:space:]]+")))
+                (goto-char (point-min))
+                (while (re-search-forward rx nil t)
+                  (push (cons (match-beginning 0) (match-end 0)) matches)
+                  (goto-char (1+ (match-beginning 0)))))
+            (let* ((head-rx (mapconcat #'regexp-quote (seq-take tokens 20) "[[:space:]]+"))
+                   (tail-rx (mapconcat #'regexp-quote (last tokens 20) "[[:space:]]+"))
+                   (max-span (max 2000 (* 2 (length quote-text)))))
+              (goto-char (point-min))
+              (while (re-search-forward head-rx nil t)
+                (let ((beg (match-beginning 0)))
+                  (save-excursion
+                    (when (re-search-forward tail-rx (min (point-max) (+ beg max-span)) t)
+                      (push (cons beg (match-end 0)) matches)))
+                  (goto-char (1+ beg)))))))))
+    (setq matches (nreverse matches))
+    (cond
+     ((null matches) nil)
+     ((or (null approx-pos) (null (cdr matches))) (car matches))
+     (t (car (sort matches
+                   (lambda (a b)
+                     (< (abs (- (car a) approx-pos))
+                        (abs (- (car b) approx-pos))))))))))
+
+(defun dkj/nov-refresh-noter-highlights ()
+  "Render `org-noter' quotes for the current EPUB chapter as yellow overlays."
+  (interactive)
+  (when (and (derived-mode-p 'nov-mode)
+             (integerp (bound-and-true-p nov-documents-index)))
+    (remove-overlays (point-min) (point-max) 'dkj/nov-noter-highlight t)
+    (dolist (entry (dkj/nov--collect-noter-quotes
+                    (bound-and-true-p nov-file-name)
+                    nov-documents-index))
+      (when-let ((span (dkj/nov--find-quote-span (cdr entry) (car entry))))
+        (let ((ov (make-overlay (car span) (cdr span))))
+          (overlay-put ov 'face 'dkj/nov-noter-highlight-face)
+          (overlay-put ov 'dkj/nov-noter-highlight t)
+          (overlay-put ov 'priority 10))))))
+
+(defun dkj/org-noter-nov-highlight-location (mode _highlight-location)
+  "Render `org-noter' highlights in `nov-mode' right after inserting a note."
+  (when (eq mode 'nov-mode)
+    (deactivate-mark)
+    (dkj/nov-refresh-noter-highlights)
+    t))
+
+(defun dkj/nov-refresh-noter-highlights-on-notes-save ()
+  "Refresh EPUB highlight overlays when an active `org-noter' notes buffer is saved."
+  (when (bound-and-true-p org-noter--session-list)
+    (let ((saved-buf (current-buffer)))
+      (dolist (session org-noter--session-list)
+        (let* ((notes-buf (ignore-errors (org-noter--session-notes-buffer session)))
+               (notes-base (and (buffer-live-p notes-buf)
+                                (or (buffer-base-buffer notes-buf) notes-buf)))
+               (doc-buf (ignore-errors (org-noter--session-doc-buffer session))))
+          (when (and (eq notes-base saved-buf)
+                     (buffer-live-p doc-buf))
+            (with-current-buffer doc-buf
+              (when (derived-mode-p 'nov-mode)
+                (dkj/nov-refresh-noter-highlights)))))))))
+
+(defun dkj/org-noter-nov-setup-highlights (mode)
+  "Render existing `org-noter' highlights when a `nov-mode' session starts."
+  (when (eq mode 'nov-mode)
+    (dkj/nov-refresh-noter-highlights)))
+
+(with-eval-after-load 'nov
+  (add-hook 'nov-post-html-render-hook #'dkj/nov-refresh-noter-highlights))
+
+(add-hook 'after-save-hook #'dkj/nov-refresh-noter-highlights-on-notes-save)
+
+(use-package org-noter
+  :config
+  (setq org-noter-highlight-selected-text t
+        org-noter-max-short-selected-text-length 0
+        org-noter-swap-window t)
+  (with-eval-after-load 'org-noter-pdf
+    (advice-add 'org-noter-pdf--highlight-location :override
+                #'dkj/org-noter-pdf-highlight-location)
+    (advice-add 'org-noter-pdf--get-selected-text :around
+                #'dkj/org-noter-pdf-get-selected-text))
+  (with-eval-after-load 'org-noter-nov
+    (add-to-list 'org-noter--add-highlight-hook
+                 #'dkj/org-noter-nov-highlight-location)
+    (advice-add 'org-noter-nov--setup-handler :after
+                #'dkj/org-noter-nov-setup-highlights)))
+
+(defun dkj/mobile-org-noter ()
+  "Call org-noter in a way that sets everything up perfectly for mobile device usage."
+  (interactive)
+  (require 'org-noter)
+  (let* ((org-noter-notes-window-location 'vertical-split)
+         (org-noter-doc-split-fraction '(0.2 . 0.8)))
+    (when (equal major-mode 'org-agenda-mode)
+      (org-agenda-switch-to))
+    (org-noter)))
 #+end_src
 
 *** Speed type
@@ -2477,17 +3120,31 @@ Create and review flashcards all from within Emacs.
 (define-key dkj-keys (kbd "C-z") #'dkj/create-cloze)
 
 (defun dkj/create-noter-vocab-card ()
+  "Create a reversible `org-srs' vocab card from the current `org-noter' selection."
   (interactive)
-  (save-excursion
-	(unless (region-active-p)
-	  (backward-word)
-	  (mark-word))
-	(org-noter-insert-note)
-	(other-window 1)
-	(dkj/create-card '(4))
-	(save-buffer)
-	(other-window 1)
-	(deactivate-mark)))
+  (if (derived-mode-p 'pdf-view-mode)
+      (progn
+        (unless (pdf-view-active-region-p)
+          (user-error "Select text in the PDF before creating a vocab card"))
+        (org-noter-insert-note)
+        (let ((notes-win (org-noter--get-notes-window))
+              (doc-win (org-noter--get-doc-window)))
+          (when (window-live-p notes-win)
+            (with-selected-window notes-win
+              (dkj/create-card '(4))
+              (save-buffer)))
+          (when (window-live-p doc-win)
+            (select-window doc-win))))
+    (save-excursion
+      (unless (region-active-p)
+        (backward-word)
+        (mark-word))
+      (org-noter-insert-note)
+      (other-window 1)
+      (dkj/create-card '(4))
+      (save-buffer)
+      (other-window 1)
+      (deactivate-mark))))
 (define-key dkj-keys (kbd "C-v") #'dkj/create-noter-vocab-card)
 
 (defun dkj/org-srs-review-all ()
@@ -2879,74 +3536,185 @@ Its helpful to have different settings for mobile use.
   (quick-sdcv-mode . olivetti-mode))
 
   ;;; Android touch selection for pdf-tools.
+  ;; Two-tap range selection (tap start word -> tap end word) plus
+  ;; drag-on-release (zero mid-drag PNG renders, ideal for Android / e-ink).
 
-(defun dkj/pdf-touch-selection-update (event state)
-  "Update the live PDF selection from touchscreen EVENT."
-  (let* ((touch-id (aref state 0))
-         (window (aref state 1))
-         (page (aref state 2))
-         (begin (aref state 3))
-         (style (aref state 4))
-         (tool (assq touch-id (cadr event)))
-         (posn (cdr-safe tool)))
-    (when (and posn
-               (eq window (posn-window posn))
-               (posn-image posn))
-      (let* ((end (posn-object-x-y posn))
-             (pixels (list (car begin)
-                           (cdr begin)
-                           (car end)
-                           (cdr end)))
-             (region
-              (pdf-util-scale-pixel-to-relative pixels)))
-        (aset state 5 region)
-        (with-selected-window window
-          (setq pdf-view-active-region (list page region))
-          (pdf-view-display-region
-           pdf-view-active-region nil style))))))
+(defcustom dkj/pdf-touch-drag-threshold 12
+  "Minimum pixel movement to treat a touch gesture as a drag instead of a tap."
+  :type 'integer
+  :group 'pdf-view)
+
+(defcustom dkj/pdf-touch-cancel-radius 25
+  "Pixel radius around the first-tap anchor where a second tap cancels selection."
+  :type 'integer
+  :group 'pdf-view)
+
+(defvar-local dkj/pdf-touch--anchor nil
+  "Pending first-tap anchor as (PAGE . (X . Y)) in image pixels, or nil.")
+
+(defun dkj/pdf-touch--clear-anchor (&rest _)
+  "Clear any pending two-tap PDF selection anchor."
+  (setq dkj/pdf-touch--anchor nil))
+
+(defun dkj/pdf-touch--moved-p (begin end)
+  "Return non-nil if pixel coordinate END moved past `dkj/pdf-touch-drag-threshold'."
+  (or (> (abs (- (car end) (car begin))) dkj/pdf-touch-drag-threshold)
+      (> (abs (- (cdr end) (cdr begin))) dkj/pdf-touch-drag-threshold)))
+
+(defun dkj/pdf-touch--event-xy (posn window begin abs-begin)
+  "Return image-relative (X . Y) for POSN in WINDOW, clamping near edges."
+  (cond
+   ((and (eq window (posn-window posn))
+         (posn-image posn))
+    (posn-object-x-y posn))
+   ((and abs-begin (posn-x-y posn))
+    (let* ((xy (posn-x-y posn))
+           (size (pdf-view-image-size t)))
+      (cons (max 0 (min (car size) (+ (car begin) (- (car xy) (car abs-begin)))))
+            (max 0 (min (cdr size) (+ (cdr begin) (- (cdr xy) (cdr abs-begin))))))))
+   (t nil)))
+
+(defun dkj/pdf-touch--select-span (page begin end style &optional rectangle-p)
+  "Select and display a PDF text span or rectangle from pixel BEGIN to END on PAGE."
+  (let* ((pixels (if rectangle-p
+                     (list (min (car begin) (car end))
+                           (min (cdr begin) (cdr end))
+                           (max (car begin) (car end))
+                           (max (cdr begin) (cdr end)))
+                   (list (car begin) (cdr begin) (car end) (cdr end))))
+         (region (pdf-util-scale-pixel-to-relative pixels)))
+    (setq pdf-view--have-rectangle-region rectangle-p
+          pdf-view-active-region (list page region))
+    (pdf-view-display-region pdf-view-active-region rectangle-p style)
+    (pdf-view--push-mark)
+    region))
 
 (defun dkj/pdf-touch-select-live (event)
-  "Select PDF text with a live touchscreen drag."
+  "Select PDF text or rectangles on touchscreens via two-tap or drag-on-release.
+Automatically uses rectangle mode on image-only pages (like comics) or when
+`dkj/pdf-rectangle-mode' is toggled on (`r'):
+- Tap 1: marks start word (or Corner 1 in rectangle mode).
+- Tap 2: extends selection to end word (or opposite corner in rectangle mode).
+- Tap same spot again (or anywhere after a completed range): clears.
+- Drag: tracks finger with zero mid-drag PNG renders, selecting on release."
   (interactive "e")
-  (let* ((start (cdadr event))
+  (let* ((touch-id (caadr event))
+         (start (cdadr event))
          (window (and start (posn-window start))))
     (when (and (windowp window) (posn-image start))
       (with-selected-window window
-        (let* ((page
-                (if pdf-view-roll-minor-mode
-                    (/ (+ 3 (posn-point start)) 4)
-                  (pdf-view-current-page)))
-               (state
-                (vector (caadr event)
-                        window
-                        page
-                        (posn-object-x-y start)
-                        pdf-view-selection-style
-                        nil))
-               (result
-                (touch-screen-track-drag
-                 event
-                 #'dkj/pdf-touch-selection-update
-                 state)))
-          (if (and (eq result t) (aref state 5))
-              (progn
-                (setq pdf-view-active-region
-                      (list page (aref state 5)))
-                (pdf-view--push-mark))
-            (pdf-view-deactivate-region)))))))
+        (let* ((page (if pdf-view-roll-minor-mode
+                         (/ (+ 3 (posn-point start)) 4)
+                       (pdf-view-current-page)))
+               (rect-p (dkj/pdf-use-rectangle-p page))
+               (begin (posn-object-x-y start))
+               (abs-begin (posn-x-y start))
+               (style pdf-view-selection-style)
+               (disable-inhibit-text-conversion t)
+               (moved-p nil)
+               (latest-end begin)
+               (done nil))
+          ;; Lightweight event loop: NO PNG rendering until finger lifts.
+          (while (not done)
+            (let ((ev (read-event nil)))
+              (cond
+               ((memq ev dkj/pdf--ignored-touch-prefixes)
+                nil)
+               ((eq (car-safe ev) 'touchscreen-update)
+                (if-let* ((tool (assq touch-id (cadr ev))))
+                    (when-let* ((posn (cdr tool))
+                                (end (dkj/pdf-touch--event-xy posn window begin abs-begin)))
+                      (setq latest-end end)
+                      (when (dkj/pdf-touch--moved-p begin end)
+                        (setq moved-p t)))
+                  (setq done t)))
+               ((eq (car-safe ev) 'touchscreen-end)
+                (when (eq (caadr ev) touch-id)
+                  (when-let* ((posn (cdadr ev))
+                              (end (dkj/pdf-touch--event-xy posn window begin abs-begin)))
+                    (setq latest-end end)
+                    (when (dkj/pdf-touch--moved-p begin end)
+                      (setq moved-p t)))
+                  (setq done t)))
+               ((memq (car-safe ev)
+                      '(touchscreen-begin text-conversion switch-frame
+                        focus-in focus-out mouse-movement))
+                nil)
+               (t
+                (push ev unread-command-events)
+                (setq done t)))))
+          (cond
+           ;; 1. Drag gesture -> single render on release
+           (moved-p
+            (setq dkj/pdf-touch--anchor nil)
+            (dkj/pdf-touch--select-span page begin latest-end style rect-p))
+           ;; 2. Second tap with an active anchor on the same page
+           ((and dkj/pdf-touch--anchor
+                 (eql (car dkj/pdf-touch--anchor) page))
+            (let ((anchor-xy (cdr dkj/pdf-touch--anchor)))
+              (setq dkj/pdf-touch--anchor nil)
+              (if (and (<= (abs (- (car begin) (car anchor-xy))) dkj/pdf-touch-cancel-radius)
+                       (<= (abs (- (cdr begin) (cdr anchor-xy))) dkj/pdf-touch-cancel-radius))
+                  (pdf-view-deactivate-region)
+                (dkj/pdf-touch--select-span page anchor-xy begin style rect-p))))
+           ;; 3. Tap when a completed selection is already active -> clear it
+           ((pdf-view-active-region-p)
+            (setq dkj/pdf-touch--anchor nil)
+            (pdf-view-deactivate-region))
+           ;; 4. First tap -> highlight single word (or corner marker box in rectangle mode)
+           (t
+            (setq dkj/pdf-touch--anchor (cons page begin))
+            (if rect-p
+                (let* ((size (pdf-view-image-size t))
+                       (p0 (cons (max 0 (- (car begin) 8))
+                                 (max 0 (- (cdr begin) 8))))
+                       (p1 (cons (min (car size) (+ (car begin) 8))
+                                 (min (cdr size) (+ (cdr begin) 8)))))
+                  (dkj/pdf-touch--select-span page p0 p1 style t)
+                  (message "Corner 1 set — tap opposite corner, then Mark/i"))
+              (dkj/pdf-touch--select-span page begin begin style nil)
+              (message "Start selected — tap end word, or h/i/C-t C-v")))))))))
 
 (defun dkj/pdf-enable-live-touch-selection ()
-  "Enable live touch selection in the current PDF buffer."
+  "Enable two-tap and drag-on-release touch selection in the current PDF buffer."
   (setq-local touch-screen-simple-mouse-conversion nil)
-  (setq-local pdf-view-inhibit-hotspots t))
+  (setq-local pdf-view-inhibit-hotspots t)
+  (add-hook 'pdf-view-after-change-page-hook #'dkj/pdf-touch--clear-anchor nil t))
 
 (with-eval-after-load 'pdf-view
   (define-key pdf-view-mode-map
               [touchscreen-begin]
               #'dkj/pdf-touch-select-live)
   (define-key pdf-view-mode-map [drag-mouse-1] nil)
+  (advice-add 'pdf-view-deactivate-region :after #'dkj/pdf-touch--clear-anchor)
   (add-hook 'pdf-view-mode-hook
             #'dkj/pdf-enable-live-touch-selection))
+#+end_src
+
+*** Toko (prompt board on rary canvas)
+:PROPERTIES:
+:ID:       69d47c28-1f56-455d-857a-ffbf9094f85a
+:END:
+Local install of =rary=, =toko.el=, and the Android modern SQLite shim (=toko-android-sqlite=, routing Toko's DB through Termux's SQLite 3.54+ for FTS5/JSON1 support).
+
+#+begin_src emacs-lisp
+(let ((rary-dir (expand-file-name "~/.local/src/rary"))
+      (toko-dir (expand-file-name "~/.local/src/toko.el"))
+      (sqlite-shim-dir (expand-file-name "~/.local/src/toko-android-sqlite")))
+  (when (and (file-directory-p rary-dir)
+             (file-directory-p toko-dir))
+    (add-to-list 'load-path rary-dir)
+    (add-to-list 'load-path toko-dir)
+    (when (and (eq system-type 'android)
+               (file-directory-p sqlite-shim-dir))
+      (add-to-list 'load-path sqlite-shim-dir)
+      (require 'toko-android-sqlite)
+      (with-eval-after-load 'rary
+        (require 'rary-android)))
+    (autoload 'toko "toko" "Open the Toko prompt board." t)
+    (autoload 'toko-demo "toko-demo" "Open the Toko demo board." t)
+    (autoload 'toko-capture "toko-capture" "Capture a card to Toko." t)
+    (autoload 'toko-send-region "toko-capture" "Send region to a Toko agent." t)))
 #+end_src
 
 ** Load other files
