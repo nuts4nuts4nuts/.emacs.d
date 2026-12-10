@@ -2289,6 +2289,8 @@ When multiple matches exist, pick the one closest to APPROX-POS."
   :custom
   (agent-shell-session-restore-verbosity 'full)
   (agent-shell-session-fork-restore-history t)
+  (agent-shell-header-stype 'text)
+  (agent-shell-show-config-icons nil)
   :config
   ;; `system-sleep' requires D-Bus/logind, which isn't available on Android.
   (when (eq system-type 'android)
