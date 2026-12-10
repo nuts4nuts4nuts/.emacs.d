@@ -2790,7 +2790,7 @@ The DWIM behaviour of this command is as follows:
 (use-package org-timegrid
   :vc (:url "https://github.com/Gleek/org-timegrid" :rev :newest)
   :demand t
-  :bind (:map dkj-keys ("C-d" . (lambda () (interactive) (org-timegrid-week) (delete-other-windows))))
+  :bind (:map dkj-keys ("C-f" . (lambda () (interactive) (org-timegrid-week) (delete-other-windows))))
   :init
   ;; The symbol `agenda' means: read events from `org-agenda-files'.
   (setq org-timegrid-org-files 'agenda
@@ -3074,6 +3074,14 @@ Automatically uses rectangle mode on image-only pages (like comics) or when
     (autoload 'toko-demo "toko-demo" "Open the Toko demo board." t)
     (autoload 'toko-capture "toko-capture" "Capture a card to Toko." t)
     (autoload 'toko-send-region "toko-capture" "Send region to a Toko agent." t)))
+
+(use-package ai-code
+  :after ghostel
+  :custom
+  (ai-code-backends-infra-terminal-backend 'ghostel)
+  :config
+  (ai-code-set-backend 'antigravity)
+  (define-key dkj-keys (kbd "C-d") #'ai-code-menu))
 
 ;; Load customize stuff
 (setq custom-file (concat user-emacs-directory "custom.el"))

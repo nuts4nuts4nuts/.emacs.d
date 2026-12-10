@@ -3415,7 +3415,7 @@ A cool SVG calendar for org with draggable events and everything!
 (use-package org-timegrid
   :vc (:url "https://github.com/Gleek/org-timegrid" :rev :newest)
   :demand t
-  :bind (:map dkj-keys ("C-d" . (lambda () (interactive) (org-timegrid-week) (delete-other-windows))))
+  :bind (:map dkj-keys ("C-f" . (lambda () (interactive) (org-timegrid-week) (delete-other-windows))))
   :init
   ;; The symbol `agenda' means: read events from `org-agenda-files'.
   (setq org-timegrid-org-files 'agenda
@@ -3715,6 +3715,21 @@ Local install of =rary=, =toko.el=, and the Android modern SQLite shim (=toko-an
     (autoload 'toko-demo "toko-demo" "Open the Toko demo board." t)
     (autoload 'toko-capture "toko-capture" "Capture a card to Toko." t)
     (autoload 'toko-send-region "toko-capture" "Send region to a Toko agent." t)))
+#+end_src
+
+*** ai-code
+:PROPERTIES:
+:ID:       d92e485b-d9e6-4cd6-ad8c-1308ab779e89
+:END:
+Some other AI stuff???
+#+begin_src emacs-lisp
+(use-package ai-code
+  :after ghostel
+  :custom
+  (ai-code-backends-infra-terminal-backend 'ghostel)
+  :config
+  (ai-code-set-backend 'antigravity)
+  (define-key dkj-keys (kbd "C-d") #'ai-code-menu))
 #+end_src
 
 ** Load other files
