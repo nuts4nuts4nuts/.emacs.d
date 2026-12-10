@@ -3075,14 +3075,6 @@ Automatically uses rectangle mode on image-only pages (like comics) or when
     (autoload 'toko-capture "toko-capture" "Capture a card to Toko." t)
     (autoload 'toko-send-region "toko-capture" "Send region to a Toko agent." t)))
 
-(use-package ai-code
-  :after ghostel
-  :custom
-  (ai-code-backends-infra-terminal-backend 'ghostel)
-  :config
-  (ai-code-set-backend 'antigravity)
-  (define-key dkj-keys (kbd "C-d") #'ai-code-menu))
-
 ;; Load customize stuff
 (setq custom-file (concat user-emacs-directory "custom.el"))
 (when (file-exists-p custom-file)

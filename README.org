@@ -3717,21 +3717,6 @@ Local install of =rary=, =toko.el=, and the Android modern SQLite shim (=toko-an
     (autoload 'toko-send-region "toko-capture" "Send region to a Toko agent." t)))
 #+end_src
 
-*** ai-code
-:PROPERTIES:
-:ID:       d92e485b-d9e6-4cd6-ad8c-1308ab779e89
-:END:
-Some other AI stuff???
-#+begin_src emacs-lisp
-(use-package ai-code
-  :after ghostel
-  :custom
-  (ai-code-backends-infra-terminal-backend 'ghostel)
-  :config
-  (ai-code-set-backend 'antigravity)
-  (define-key dkj-keys (kbd "C-d") #'ai-code-menu))
-#+end_src
-
 ** Load other files
 :PROPERTIES:
 :ID:       2AA38BCE-B3F0-4D6C-B7C0-CE00B9BB22EB
