@@ -3868,20 +3868,24 @@ include `Authorization: Bearer <token>'."
   :type '(choice (const :tag "Disabled (loopback only)" nil)
                  (string :tag "Bearer token")))
 
-(defcustom emacs-android-widget-max-lines 200
-  "Default maximum number of buffer lines sent to a widget."
-  :type 'integer)
+(defcustom emacs-android-widget-max-lines 5000
+  "Default maximum number of buffer lines sent to a widget.
+Set to nil for no limit."
+  :type '(choice (integer :tag "Max lines")
+                 (const :tag "Unlimited" nil)))
 
 (defcustom emacs-android-widget-max-line-length 400
   "Maximum number of characters per line sent to a widget."
   :type 'integer)
 
-(defcustom emacs-android-widget-scroll-context-lines 0
+(defcustom emacs-android-widget-scroll-context-lines nil
   "Number of buffer lines to include above `window-start' when syncing scroll.
-With 0 (default), the top line of the widget matches Emacs's exact
-`window-start' reliably on all Android launchers.  Higher values allow
-scrolling upward on the home screen above Emacs's top visible line."
-  :type 'integer)
+When nil (default), include the whole buffer from `point-min' (up to
+`emacs-android-widget-max-lines', centering around `window-start' only
+if a buffer exceeds that limit) and scroll the widget to `window-start'.
+When an integer, start at most that many lines above `window-start'."
+  :type '(choice (const :tag "Whole buffer" nil)
+                 (integer :tag "Lines above window-start")))
 
 (defcustom emacs-android-widget-allow-any-buffer t
   "When non-nil, unregistered widget names mirror a buffer of the same name."
@@ -4306,8 +4310,15 @@ non-nil and SOURCE is a buffer, slices from Emacs's visible `window-start'
                 (when top-pos
                   (goto-char top-pos)
                   (let* ((top-line (line-number-at-pos (point) t))
-                         (ctx (max 0 emacs-android-widget-scroll-context-lines))
-                         (target-start-line (max min-line (- top-line ctx))))
+                         (target-start-line
+                          (cond
+                           ((integerp emacs-android-widget-scroll-context-lines)
+                            (max min-line (- top-line (max 0 emacs-android-widget-scroll-context-lines))))
+                           ((or (null max-lines)
+                                (<= (count-lines (point-min) (point-max)) max-lines))
+                            min-line)
+                           (t
+                            (max min-line (- top-line (/ max-lines 2)))))))
                     (setq scroll-index (- top-line target-start-line))
                     (forward-line (- target-start-line top-line))
                     (setq start-pos (line-beginning-position))))
@@ -4315,7 +4326,7 @@ non-nil and SOURCE is a buffer, slices from Emacs's visible `window-start'
                 (let ((line-num (line-number-at-pos (point) t))
                       (count 0)
                       (done nil))
-                  (while (and (not done) (< count max-lines))
+                  (while (and (not done) (or (null max-lines) (< count max-lines)))
                     (let* ((bol (line-beginning-position))
                            (eol (line-end-position))
                            (raw (buffer-substring bol eol)))
@@ -4330,7 +4341,7 @@ non-nil and SOURCE is a buffer, slices from Emacs's visible `window-start'
      ((stringp source)
       (let ((raw-lines (split-string source "\n"))
             (line-num 1))
-        (while (and raw-lines (<= line-num max-lines))
+        (while (and raw-lines (or (null max-lines) (<= line-num max-lines)))
           (push (emacs-android-widget--serialize-line
                  (car raw-lines) line-num include-colors default-fg default-bg)
                 lines)
