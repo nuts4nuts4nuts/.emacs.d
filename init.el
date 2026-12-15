@@ -3269,6 +3269,15 @@ When nil, automatically tries `termux-am' then `/system/bin/am' on Android."
 (defvar emacs-android-widget--served-counter 0
   "Monotonic counter incremented each time a `/widget' request is served.")
 
+(defvar emacs-android-widget--event-clients nil
+  "List of live client processes subscribed to `GET /events'.")
+
+(defvar emacs-android-widget--idle-timer nil
+  "Idle timer checking whether the active buffer changed since last push.")
+
+(defvar emacs-android-widget--last-buffer-state nil
+  "Cons of (BUFFER . MODIFIED-TICK) recorded at the last auto-push.")
+
 ;;;###autoload
 (cl-defun emacs-android-widget-define
     (name &key
@@ -3748,15 +3757,13 @@ DEFAULT-FG and DEFAULT-BG."
       (openEmacs . ,(if open-emacs t :json-false))
       (snapshot . ,(emacs-android-widget-snapshot name theme)))))
 
-;;; Push Refresh Broadcasts to Android
+;;; Push Refresh to Android (/events stream + optional termux-am broadcast)
 
 (defun emacs-android-widget--find-broadcast-program ()
   "Return the command used to send Android broadcasts, or nil."
   (or emacs-android-widget-broadcast-program
       (and (eq system-type 'android)
-           (or (executable-find "termux-am")
-               (and (file-executable-p "/system/bin/am") "/system/bin/am")
-               (executable-find "am")))))
+           (executable-find "termux-am"))))
 
 (defun emacs-android-widget--send-broadcast-now (&optional name)
   "Send an asynchronous Android broadcast requesting widget refresh.
@@ -3772,6 +3779,49 @@ When NAME is non-nil, hint that only widget NAME changed."
       (ignore-errors
         (apply #'start-process "emacs-android-widget-broadcast" nil prog args)))))
 
+(defun emacs-android-widget--push-event-clients (&optional name closing)
+  "Write a refresh NDJSON line to all connected `/events' clients."
+  (let* ((json-encoding-pretty-print nil)
+         (payload `((event . "refresh")
+                    ,@(when (stringp name) `((widget . ,name)))
+                    ,@(when closing `((closing . t)))))
+         (line (concat (encode-coding-string (json-encode payload) 'utf-8) "\n"))
+         (alive nil))
+    (dolist (p emacs-android-widget--event-clients)
+      (when (process-live-p p)
+        (condition-case nil
+            (progn
+              (process-send-string p line)
+              (push p alive))
+          (error
+           (ignore-errors (delete-process p))))))
+    (setq emacs-android-widget--event-clients (nreverse alive))))
+
+(defun emacs-android-widget--notify-now (&optional name closing)
+  "Notify Android immediately via `/events' stream and optional `termux-am'."
+  (emacs-android-widget--record-buffer-state)
+  (emacs-android-widget--push-event-clients name closing)
+  (emacs-android-widget--send-broadcast-now name))
+
+(defun emacs-android-widget--record-buffer-state ()
+  "Record the current visible buffer and its modified tick."
+  (let ((buf (window-buffer (selected-window))))
+    (when (buffer-live-p buf)
+      (setq emacs-android-widget--last-buffer-state
+            (cons buf (buffer-chars-modified-tick buf))))))
+
+(defun emacs-android-widget--on-idle ()
+  "Push a refresh if the visible buffer or its contents changed while editing."
+  (when (and emacs-android-widget-mode
+             emacs-android-widget-auto-refresh-hooks
+             (or emacs-android-widget--event-clients
+                 (emacs-android-widget--find-broadcast-program)))
+    (let* ((buf (window-buffer (selected-window)))
+           (state (and (buffer-live-p buf)
+                       (cons buf (buffer-chars-modified-tick buf)))))
+      (when (and state (not (equal state emacs-android-widget--last-buffer-state)))
+        (emacs-android-widget--notify-now "default")))))
+
 ;;;###autoload
 (defun emacs-android-widget-refresh (&optional name immediate)
   "Notify the Android companion app to refresh widget NAME (or all widgets).
@@ -3782,7 +3832,7 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
                    ((symbolp name) (symbol-name name))
                    (t name))))
     (if immediate
-        (emacs-android-widget--send-broadcast-now key)
+        (emacs-android-widget--notify-now key)
       (cond
        ((null key) (setq emacs-android-widget--pending-refresh-names 'all))
        ((eq emacs-android-widget--pending-refresh-names 'all) nil)
@@ -3796,18 +3846,18 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
              #'emacs-android-widget--flush-refresh)))))
 
 (defun emacs-android-widget--flush-refresh ()
-  "Flush pending debounced Android widget refresh broadcasts."
+  "Flush pending debounced Android widget refresh notifications."
   (setq emacs-android-widget--refresh-timer nil)
   (let ((pending emacs-android-widget--pending-refresh-names))
     (setq emacs-android-widget--pending-refresh-names nil)
     (cond
      ((eq pending 'all)
-      (emacs-android-widget--send-broadcast-now nil))
+      (emacs-android-widget--notify-now nil))
      ((listp pending)
       (if (> (length pending) 1)
-          (emacs-android-widget--send-broadcast-now nil)
+          (emacs-android-widget--notify-now nil)
         (dolist (name pending)
-          (emacs-android-widget--send-broadcast-now name)))))))
+          (emacs-android-widget--notify-now name)))))))
 
 (defun emacs-android-widget--on-focus-change ()
   "Push a widget refresh when Emacs loses focus (e.g. returning to home screen)."
@@ -3833,13 +3883,14 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
   (when (and emacs-android-widget-mode
              emacs-android-widget-auto-refresh-hooks
              (process-live-p emacs-android-widget--server)
-             (emacs-android-widget--find-broadcast-program))
+             (or emacs-android-widget--event-clients
+                 (emacs-android-widget--find-broadcast-program)))
     (let ((before emacs-android-widget--served-counter)
-          (deadline (+ (float-time) 1.0)))
-      (emacs-android-widget--send-broadcast-now nil)
+          (deadline (+ (float-time) 0.8)))
+      (emacs-android-widget--notify-now nil t)
       (while (and (= emacs-android-widget--served-counter before)
                   (< (float-time) deadline))
-        (accept-process-output nil 0.05)))))
+        (accept-process-output nil 0.03)))))
 
 ;;; Minimal Loopback HTTP/1.1 Server
 
@@ -3875,6 +3926,30 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
       (process-send-string proc resp)
       (delete-process proc))))
 
+(defun emacs-android-widget--attach-event-client (proc)
+  "Upgrade PROC to a long-lived NDJSON `/events' push subscriber."
+  (when (process-live-p proc)
+    (set-process-filter proc #'ignore)
+    (set-process-sentinel
+     proc
+     (lambda (p _ev)
+       (setq emacs-android-widget--event-clients
+             (delq p emacs-android-widget--event-clients))))
+    ;; Cap subscriber count so stale connections can never accumulate.
+    (while (>= (length emacs-android-widget--event-clients) 8)
+      (let ((oldest (car (last emacs-android-widget--event-clients))))
+        (setq emacs-android-widget--event-clients
+              (delq oldest emacs-android-widget--event-clients))
+        (ignore-errors (delete-process oldest))))
+    (push proc emacs-android-widget--event-clients)
+    (process-send-string
+     proc
+     (concat "HTTP/1.1 200 OK\r\n"
+             "Content-Type: application/x-ndjson; charset=utf-8\r\n"
+             "Cache-Control: no-store\r\n"
+             "Connection: keep-alive\r\n\r\n"
+             "{\"event\":\"connected\"}\n"))))
+
 (defun emacs-android-widget--dispatch-http (proc method target headers body)
   "Dispatch a parsed HTTP request on PROC."
   (let* ((split (split-string target "?" nil))
@@ -3892,6 +3967,8 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
           (emacs-android-widget--send-json
            proc "401 Unauthorized"
            `((ok . :json-false) (error . "unauthorized"))))
+         ((and (equal method "GET") (equal path "/events"))
+          (emacs-android-widget--attach-event-client proc))
          ((and (equal method "GET") (equal path "/widget"))
           (let ((name (or (cdr (assoc "name" query)) "default"))
                 (theme (cdr (assoc "theme" query))))
@@ -3967,11 +4044,17 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
            :sentinel #'ignore))))
 
 (defun emacs-android-widget--stop-server ()
-  "Stop the loopback HTTP server and cancel pending timers."
+  "Stop the loopback HTTP server, close event clients, and cancel timers."
   (when (timerp emacs-android-widget--refresh-timer)
     (cancel-timer emacs-android-widget--refresh-timer)
     (setq emacs-android-widget--refresh-timer nil))
+  (when (timerp emacs-android-widget--idle-timer)
+    (cancel-timer emacs-android-widget--idle-timer)
+    (setq emacs-android-widget--idle-timer nil))
   (setq emacs-android-widget--pending-refresh-names nil)
+  (dolist (p emacs-android-widget--event-clients)
+    (ignore-errors (delete-process p)))
+  (setq emacs-android-widget--event-clients nil)
   (when (and emacs-android-widget--server
              (process-live-p emacs-android-widget--server))
     (delete-process emacs-android-widget--server))
@@ -3985,6 +4068,9 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
   (if emacs-android-widget-mode
       (progn
         (emacs-android-widget--start-server)
+        (emacs-android-widget--record-buffer-state)
+        (setq emacs-android-widget--idle-timer
+              (run-with-idle-timer 1.5 t #'emacs-android-widget--on-idle))
         (add-hook 'after-save-hook #'emacs-android-widget--on-after-save)
         (add-hook 'kill-emacs-hook #'emacs-android-widget--on-kill-emacs)
         (add-hook 'window-buffer-change-functions #'emacs-android-widget--on-buffer-change)
