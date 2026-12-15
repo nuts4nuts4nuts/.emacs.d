@@ -1,3 +1,6 @@
+:PROPERTIES:
+:ID:       bf036e88-9015-4cdf-a6d9-220f9cbf2f0f
+:END:
 #+title: Emacs configuration
 #+PROPERTY: header-args:emacs-lisp :tangle ./init.el :mkdirp yes
 * Org file that makes an el file
@@ -123,11 +126,7 @@ These are some basic settings to make life a little better. They don't relate to
 (setq backup-directory-alist
 	  `(("." . ,(concat user-emacs-directory "backups"))))
 
-;; When I send mail from emacs, open the default mail client (because I haven't set up sending mail from emacs yet).
-;; (setq send-mail-function 'mailclient-send-it)
-(setq sendmail-program "gmi")
-(setq message-sendmail-extra-arguments '("send" "--quiet" "-t" "-C" "~/.mail/dvdjoh.gmail"))
-(setq notmuch-fcc-dirs nil)
+;; Mail sending is configured in the Notmuch package section below.
 
 ;; Save minibuffer history across sessions
 (savehist-mode 1)
@@ -147,7 +146,7 @@ These are some basic settings to make life a little better. They don't relate to
 (setq enable-recursive-minibuffers t)
 
 ;; Make bash the default explicit shell
-(setq explicit-shell-file-name "/bin/bash")
+(setq explicit-shell-file-name (or (executable-find "bash") "/bin/bash"))
 
 ;; Use bash_history in shell mode
 (add-hook 'shell-mode-hook 'dkj/shell-mode-hook)
@@ -1510,6 +1509,26 @@ Lets get parallel
 
 #+begin_src emacs-lisp
 (use-package elixir-mode)
+#+end_src
+
+**** Lean 4
+:PROPERTIES:
+:ID:       7B4C9E21-5F1A-4D83-9C6E-2A8F4D01E5B3
+:END:
+
+Theorem proving in Lean 4.
+
+#+begin_src emacs-lisp
+(use-package lean4-mode
+  :vc (:url "https://github.com/leanprover-community/lean4-mode.git" :rev :newest)
+  :defer t
+  :config
+  ;; Silence "Unknown request method: workspace/inlayHint/refresh" warnings
+  ;; from Lean 4's LSP server, which lsp-mode doesn't handle yet.
+  (when-let* ((client (gethash 'lean4-lsp lsp-clients)))
+    (puthash "workspace/inlayHint/refresh"
+             (lambda (_workspace _params) nil)
+             (lsp--client-request-handlers client))))
 #+end_src
 
 **** Org-babel
@@ -3454,6 +3473,57 @@ A cool SVG calendar for org with draggable events and everything!
         org-timegrid-agenda-separator t
         org-timegrid-agenda-minutes-before 300
         org-timegrid-agenda-minutes-after 300))
+#+end_src
+
+*** Notmuch
+:PROPERTIES:
+:ID:       203081b1-abdc-45bb-aeb8-bb37c45ef046
+:END:
+Basic email setup using =notmuch= with =lieer= (=gmi=) for Gmail sync and sending.
+
+#+begin_src emacs-lisp
+(setq user-full-name "David Johnston"
+      user-mail-address "dvdjoh@gmail.com"
+      send-mail-function #'sendmail-send-it
+      message-send-mail-function #'message-send-mail-with-sendmail
+      sendmail-program "gmi"
+      message-sendmail-extra-arguments '("send" "--quiet" "-t" "-C" "~/.mail/dvdjoh.gmail")
+      message-sendmail-envelope-from 'header)
+
+(defun dkj/notmuch-sync ()
+  "Sync Gmail via lieer (`gmi sync') asynchronously and refresh notmuch."
+  (interactive)
+  (let ((buf (get-buffer-create "*gmi-sync*")))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)))
+    (message "Syncing mail with gmi...")
+    (make-process
+     :name "gmi-sync"
+     :buffer buf
+     :command (list "gmi" "sync" "-C" (expand-file-name "~/.mail/dvdjoh.gmail"))
+     :sentinel
+     (lambda (proc _event)
+       (when (memq (process-status proc) '(exit signal))
+         (if (= (process-exit-status proc) 0)
+             (progn
+               (when (fboundp 'notmuch-refresh-all-buffers)
+                 (notmuch-refresh-all-buffers))
+               (message "Mail sync complete."))
+           (message "Mail sync failed (exit %d); see *gmi-sync* buffer."
+                    (process-exit-status proc))))))))
+
+(use-package notmuch
+  :commands (notmuch notmuch-search notmuch-mua-new-mail)
+  :custom
+  (notmuch-fcc-dirs nil)
+  (notmuch-search-oldest-first nil)
+  (notmuch-show-logo nil)
+  :bind
+  (:map notmuch-hello-mode-map
+        ("G" . dkj/notmuch-sync)
+   :map notmuch-search-mode-map
+        ("G" . dkj/notmuch-sync)))
 #+end_src
 ** Android stuff
 :PROPERTIES:

@@ -82,11 +82,7 @@
 (setq backup-directory-alist
 	  `(("." . ,(concat user-emacs-directory "backups"))))
 
-;; When I send mail from emacs, open the default mail client (because I haven't set up sending mail from emacs yet).
-;; (setq send-mail-function 'mailclient-send-it)
-(setq sendmail-program "gmi")
-(setq message-sendmail-extra-arguments '("send" "--quiet" "-t" "-C" "~/.mail/dvdjoh.gmail"))
-(setq notmuch-fcc-dirs nil)
+;; Mail sending is configured in the Notmuch package section below.
 
 ;; Save minibuffer history across sessions
 (savehist-mode 1)
@@ -106,7 +102,7 @@
 (setq enable-recursive-minibuffers t)
 
 ;; Make bash the default explicit shell
-(setq explicit-shell-file-name "/bin/bash")
+(setq explicit-shell-file-name (or (executable-find "bash") "/bin/bash"))
 
 ;; Use bash_history in shell mode
 (add-hook 'shell-mode-hook 'dkj/shell-mode-hook)
@@ -1117,6 +1113,17 @@ ITEMS is a list of item definitions, where each definition is:
 (use-package ob-go)
 
 (use-package elixir-mode)
+
+(use-package lean4-mode
+  :vc (:url "https://github.com/leanprover-community/lean4-mode.git" :rev :newest)
+  :defer t
+  :config
+  ;; Silence "Unknown request method: workspace/inlayHint/refresh" warnings
+  ;; from Lean 4's LSP server, which lsp-mode doesn't handle yet.
+  (when-let* ((client (gethash 'lean4-lsp lsp-clients)))
+    (puthash "workspace/inlayHint/refresh"
+             (lambda (_workspace _params) nil)
+             (lsp--client-request-handlers client))))
 
 (use-package ob-go)
 
@@ -2829,6 +2836,49 @@ The DWIM behaviour of this command is as follows:
         org-timegrid-agenda-separator t
         org-timegrid-agenda-minutes-before 300
         org-timegrid-agenda-minutes-after 300))
+
+(setq user-full-name "David Johnston"
+      user-mail-address "dvdjoh@gmail.com"
+      send-mail-function #'sendmail-send-it
+      message-send-mail-function #'message-send-mail-with-sendmail
+      sendmail-program "gmi"
+      message-sendmail-extra-arguments '("send" "--quiet" "-t" "-C" "~/.mail/dvdjoh.gmail")
+      message-sendmail-envelope-from 'header)
+
+(defun dkj/notmuch-sync ()
+  "Sync Gmail via lieer (`gmi sync') asynchronously and refresh notmuch."
+  (interactive)
+  (let ((buf (get-buffer-create "*gmi-sync*")))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)))
+    (message "Syncing mail with gmi...")
+    (make-process
+     :name "gmi-sync"
+     :buffer buf
+     :command (list "gmi" "sync" "-C" (expand-file-name "~/.mail/dvdjoh.gmail"))
+     :sentinel
+     (lambda (proc _event)
+       (when (memq (process-status proc) '(exit signal))
+         (if (= (process-exit-status proc) 0)
+             (progn
+               (when (fboundp 'notmuch-refresh-all-buffers)
+                 (notmuch-refresh-all-buffers))
+               (message "Mail sync complete."))
+           (message "Mail sync failed (exit %d); see *gmi-sync* buffer."
+                    (process-exit-status proc))))))))
+
+(use-package notmuch
+  :commands (notmuch notmuch-search notmuch-mua-new-mail)
+  :custom
+  (notmuch-fcc-dirs nil)
+  (notmuch-search-oldest-first nil)
+  (notmuch-show-logo nil)
+  :bind
+  (:map notmuch-hello-mode-map
+        ("G" . dkj/notmuch-sync)
+   :map notmuch-search-mode-map
+        ("G" . dkj/notmuch-sync)))
 
 (when (eq system-type 'android)
   ;; tool bar is cool and should be on bottom
