@@ -3525,6 +3525,139 @@ Basic email setup using =notmuch= with =lieer= (=gmi=) for Gmail sync and sendin
    :map notmuch-search-mode-map
         ("G" . dkj/notmuch-sync)))
 #+end_src
+*** Elfeed
+RSS/Atom feed reader with a plain Elisp feed list, comfortable `olivetti-mode` reading, narrow Android list formatting, and an Android home-screen widget (`elfeed`) for unread entries.
+
+#+begin_src emacs-lisp
+(defvar dkj/elfeed-widget--entries nil
+  "Vector of `elfeed-entry' objects currently shown in the `elfeed' Android widget.")
+
+(defvar dkj/elfeed-widget--unread-count 0
+  "Most recent total unread count for the `elfeed' Android widget subtitle.")
+
+(use-package elfeed
+  :commands (elfeed elfeed-update)
+  :custom
+  (elfeed-use-curl (not (null (executable-find "curl"))))
+  (elfeed-search-filter "@2-weeks-ago +unread")
+  ;; Add your RSS/Atom feeds here. Tags are plain symbols after the URL.
+  (elfeed-feeds
+   '(("https://sachachua.com/blog/category/emacs-news/feed/" emacs news)
+     ("https://planet.emacslife.com/atom.xml" emacs)
+     ;; ("https://example.com/feed.xml" tech blog)
+     ))
+  :config
+  ;; Comfortable reading mode in elfeed-show buffers (desktop + Android).
+  (defun dkj/elfeed-show-setup ()
+    "Wrap and center Elfeed articles cleanly with `olivetti-mode'."
+    (setq-local shr-width nil
+                olivetti-style nil
+                olivetti-minimum-body-width 1
+                olivetti-body-width (if (eq system-type 'android) 60 76))
+    (visual-line-mode 1)
+    (olivetti-mode 1))
+  (add-hook 'elfeed-show-mode-hook #'dkj/elfeed-show-setup)
+
+  ;; Compact, narrow-screen entry format on Android.
+  (defun dkj/elfeed-search-print-entry-android (entry)
+    "Print ENTRY in a compact format suited to narrow Android screens."
+    (let* ((date (format-time-string "%m-%d" (seconds-to-time (elfeed-entry-date entry))))
+           (title (or (elfeed-meta entry :title) (elfeed-entry-title entry) ""))
+           (title-faces (elfeed-search--faces (elfeed-entry-tags entry)))
+           (feed (elfeed-entry-feed entry))
+           (feed-title (when feed
+                         (or (elfeed-meta feed :title) (elfeed-feed-title feed) "")))
+           (avail (max 20 (- (window-width) 8)))
+           (title-col (elfeed-format-column title avail :left)))
+      (insert (propertize date 'face 'elfeed-search-date-face) " ")
+      (insert (propertize title-col 'face title-faces 'kbd-help title))
+      (when (and feed-title (not (string-empty-p feed-title)))
+        (insert " " (propertize feed-title 'face 'elfeed-search-feed-face)))))
+
+  (when (eq system-type 'android)
+    (setq elfeed-search-print-entry-function #'dkj/elfeed-search-print-entry-android))
+
+  ;; Helpers for the `elfeed' Android home-screen widget.
+  (defun dkj/elfeed-widget--render (&optional max-items)
+    "Return a propertized string of unread Elfeed entries for the Android widget."
+    (elfeed-db-ensure)
+    (let ((limit (or max-items 30))
+          (entries nil)
+          (total-unread 0))
+      (with-elfeed-db-visit (entry feed)
+        (when (memq 'unread (elfeed-entry-tags entry))
+          (setq total-unread (1+ total-unread))
+          (when (< (length entries) limit)
+            (push (cons entry feed) entries))))
+      (setq entries (nreverse entries)
+            dkj/elfeed-widget--unread-count total-unread
+            dkj/elfeed-widget--entries (vconcat (mapcar #'car entries)))
+      (if (null entries)
+          (propertize "No unread entries. Tap Fetch to refresh." 'face 'italic)
+        (mapconcat
+         (lambda (pair)
+           (let* ((entry (car pair))
+                  (feed (cdr pair))
+                  (feed-name (or (and feed (or (elfeed-meta feed :title)
+                                               (elfeed-feed-title feed)))
+                                 ""))
+                  (short-feed (if (> (length feed-name) 16)
+                                  (concat (substring feed-name 0 15) "…")
+                                feed-name))
+                  (title (or (elfeed-meta entry :title) (elfeed-entry-title entry) "(untitled)")))
+             (if (string-empty-p short-feed)
+                 title
+               (concat (propertize short-feed 'face 'bold) " · " title))))
+         entries
+         "\n"))))
+
+  (defun dkj/elfeed-widget--notify (&rest _)
+    "Push a debounced refresh to the `elfeed' Android widget."
+    (when (fboundp 'emacs-android-widget-refresh)
+      (emacs-android-widget-refresh 'elfeed)))
+
+  (add-hook 'elfeed-new-entry-hook #'dkj/elfeed-widget--notify)
+  (add-hook 'elfeed-tag-hooks #'dkj/elfeed-widget--notify)
+  (add-hook 'elfeed-untag-hooks #'dkj/elfeed-widget--notify))
+
+;; Register the `elfeed' Android home-screen widget (lazy-loads elfeed on demand).
+(with-eval-after-load 'emacs-android-widget
+  (emacs-android-widget-define 'elfeed
+    :title "Elfeed"
+    :subtitle (lambda ()
+                (format "%d unread · %s"
+                        dkj/elfeed-widget--unread-count
+                        (format-time-string "%H:%M")))
+    :monospace nil
+    :font-size 13
+    :preserve-colors 'auto
+    :tap-mode 'open
+    :generator (lambda ()
+                 (require 'elfeed)
+                 (dkj/elfeed-widget--render 30))
+    :on-open (lambda ()
+               (require 'elfeed)
+               (elfeed)
+               '(:open-emacs t))
+    :on-tap (lambda (line _text)
+              (require 'elfeed)
+              (let ((idx (1- line)))
+                (if (and (vectorp dkj/elfeed-widget--entries)
+                         (>= idx 0)
+                         (< idx (length dkj/elfeed-widget--entries)))
+                    (let ((entry (aref dkj/elfeed-widget--entries idx)))
+                      (elfeed-untag entry 'unread)
+                      (elfeed-show-entry entry))
+                  (elfeed)))
+              '(:open-emacs t))
+    :actions `((:id "fetch"
+                :label "Fetch"
+                :open-emacs nil
+                :handler ,(lambda ()
+                            (require 'elfeed)
+                            (elfeed-update)
+                            '(:open-emacs nil))))))
+#+end_src
 ** Android stuff
 :PROPERTIES:
 :ID:       4c1bcb00-b749-42d8-a02a-da02f5c13e7d
