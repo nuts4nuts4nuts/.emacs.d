@@ -2880,135 +2880,6 @@ The DWIM behaviour of this command is as follows:
    :map notmuch-search-mode-map
         ("G" . dkj/notmuch-sync)))
 
-(defvar dkj/elfeed-widget--entries nil
-  "Vector of `elfeed-entry' objects currently shown in the `elfeed' Android widget.")
-
-(defvar dkj/elfeed-widget--unread-count 0
-  "Most recent total unread count for the `elfeed' Android widget subtitle.")
-
-(use-package elfeed
-  :commands (elfeed elfeed-update)
-  :custom
-  (elfeed-use-curl (not (null (executable-find "curl"))))
-  (elfeed-search-filter "@2-weeks-ago +unread")
-  ;; Add your RSS/Atom feeds here. Tags are plain symbols after the URL.
-  (elfeed-feeds
-   '(("https://sachachua.com/blog/category/emacs-news/feed/" emacs news)
-     ("https://planet.emacslife.com/atom.xml" emacs)
-     ;; ("https://example.com/feed.xml" tech blog)
-     ))
-  :config
-  ;; Comfortable reading mode in elfeed-show buffers (desktop + Android).
-  (defun dkj/elfeed-show-setup ()
-    "Wrap and center Elfeed articles cleanly with `olivetti-mode'."
-    (setq-local shr-width nil
-                olivetti-style nil
-                olivetti-minimum-body-width 1
-                olivetti-body-width (if (eq system-type 'android) 60 76))
-    (visual-line-mode 1)
-    (olivetti-mode 1))
-  (add-hook 'elfeed-show-mode-hook #'dkj/elfeed-show-setup)
-
-  ;; Compact, narrow-screen entry format on Android.
-  (defun dkj/elfeed-search-print-entry-android (entry)
-    "Print ENTRY in a compact format suited to narrow Android screens."
-    (let* ((date (format-time-string "%m-%d" (seconds-to-time (elfeed-entry-date entry))))
-           (title (or (elfeed-meta entry :title) (elfeed-entry-title entry) ""))
-           (title-faces (elfeed-search--faces (elfeed-entry-tags entry)))
-           (feed (elfeed-entry-feed entry))
-           (feed-title (when feed
-                         (or (elfeed-meta feed :title) (elfeed-feed-title feed) "")))
-           (avail (max 20 (- (window-width) 8)))
-           (title-col (elfeed-format-column title avail :left)))
-      (insert (propertize date 'face 'elfeed-search-date-face) " ")
-      (insert (propertize title-col 'face title-faces 'kbd-help title))
-      (when (and feed-title (not (string-empty-p feed-title)))
-        (insert " " (propertize feed-title 'face 'elfeed-search-feed-face)))))
-
-  (when (eq system-type 'android)
-    (setq elfeed-search-print-entry-function #'dkj/elfeed-search-print-entry-android))
-
-  ;; Helpers for the `elfeed' Android home-screen widget.
-  (defun dkj/elfeed-widget--render (&optional max-items)
-    "Return a propertized string of unread Elfeed entries for the Android widget."
-    (elfeed-db-ensure)
-    (let ((limit (or max-items 30))
-          (entries nil)
-          (total-unread 0))
-      (with-elfeed-db-visit (entry feed)
-        (when (memq 'unread (elfeed-entry-tags entry))
-          (setq total-unread (1+ total-unread))
-          (when (< (length entries) limit)
-            (push (cons entry feed) entries))))
-      (setq entries (nreverse entries)
-            dkj/elfeed-widget--unread-count total-unread
-            dkj/elfeed-widget--entries (vconcat (mapcar #'car entries)))
-      (if (null entries)
-          (propertize "No unread entries. Tap Fetch to refresh." 'face 'italic)
-        (mapconcat
-         (lambda (pair)
-           (let* ((entry (car pair))
-                  (feed (cdr pair))
-                  (feed-name (or (and feed (or (elfeed-meta feed :title)
-                                               (elfeed-feed-title feed)))
-                                 ""))
-                  (short-feed (if (> (length feed-name) 16)
-                                  (concat (substring feed-name 0 15) "…")
-                                feed-name))
-                  (title (or (elfeed-meta entry :title) (elfeed-entry-title entry) "(untitled)")))
-             (if (string-empty-p short-feed)
-                 title
-               (concat (propertize short-feed 'face 'bold) " · " title))))
-         entries
-         "\n"))))
-
-  (defun dkj/elfeed-widget--notify (&rest _)
-    "Push a debounced refresh to the `elfeed' Android widget."
-    (when (fboundp 'emacs-android-widget-refresh)
-      (emacs-android-widget-refresh 'elfeed)))
-
-  (add-hook 'elfeed-new-entry-hook #'dkj/elfeed-widget--notify)
-  (add-hook 'elfeed-tag-hooks #'dkj/elfeed-widget--notify)
-  (add-hook 'elfeed-untag-hooks #'dkj/elfeed-widget--notify))
-
-;; Register the `elfeed' Android home-screen widget (lazy-loads elfeed on demand).
-(with-eval-after-load 'emacs-android-widget
-  (emacs-android-widget-define 'elfeed
-    :title "Elfeed"
-    :subtitle (lambda ()
-                (format "%d unread · %s"
-                        dkj/elfeed-widget--unread-count
-                        (format-time-string "%H:%M")))
-    :monospace nil
-    :font-size 13
-    :preserve-colors 'auto
-    :tap-mode 'open
-    :generator (lambda ()
-                 (require 'elfeed)
-                 (dkj/elfeed-widget--render 30))
-    :on-open (lambda ()
-               (require 'elfeed)
-               (elfeed)
-               '(:open-emacs t))
-    :on-tap (lambda (line _text)
-              (require 'elfeed)
-              (let ((idx (1- line)))
-                (if (and (vectorp dkj/elfeed-widget--entries)
-                         (>= idx 0)
-                         (< idx (length dkj/elfeed-widget--entries)))
-                    (let ((entry (aref dkj/elfeed-widget--entries idx)))
-                      (elfeed-untag entry 'unread)
-                      (elfeed-show-entry entry))
-                  (elfeed)))
-              '(:open-emacs t))
-    :actions `((:id "fetch"
-                :label "Fetch"
-                :open-emacs nil
-                :handler ,(lambda ()
-                            (require 'elfeed)
-                            (elfeed-update)
-                            '(:open-emacs nil))))))
-
 (when (eq system-type 'android)
   ;; tool bar is cool and should be on bottom
   (tool-bar-mode 1)
@@ -3395,6 +3266,9 @@ When nil, automatically tries `termux-am' then `/system/bin/am' on Android."
 (defvar emacs-android-widget--pending-refresh-names nil
   "List of widget names awaiting a debounced refresh, or `all'.")
 
+(defvar emacs-android-widget--served-counter 0
+  "Monotonic counter incremented each time a `/widget' request is served.")
+
 ;;;###autoload
 (cl-defun emacs-android-widget-define
     (name &key
@@ -3657,6 +3531,11 @@ DEFAULT-FG and DEFAULT-BG."
        ((equal name "default")
         (list :name "default"
               :buffer (lambda () (window-buffer (selected-window)))
+              :title "Emacs"
+              :subtitle (lambda ()
+                          (format "%s · %s"
+                                  (buffer-name (window-buffer (selected-window)))
+                                  (format-time-string "%H:%M")))
               :monospace emacs-android-widget-default-monospace
               :font-size emacs-android-widget-default-font-size
               :line-numbers nil
@@ -3943,6 +3822,25 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
              emacs-android-widget-auto-refresh-hooks)
     (emacs-android-widget-refresh)))
 
+(defun emacs-android-widget--on-buffer-change (&rest _)
+  "Push a debounced widget refresh when the visible buffer changes."
+  (when (and emacs-android-widget-mode
+             emacs-android-widget-auto-refresh-hooks)
+    (emacs-android-widget-refresh "default")))
+
+(defun emacs-android-widget--on-kill-emacs ()
+  "Push a final widget refresh and briefly serve the fetch before Emacs exits."
+  (when (and emacs-android-widget-mode
+             emacs-android-widget-auto-refresh-hooks
+             (process-live-p emacs-android-widget--server)
+             (emacs-android-widget--find-broadcast-program))
+    (let ((before emacs-android-widget--served-counter)
+          (deadline (+ (float-time) 1.0)))
+      (emacs-android-widget--send-broadcast-now nil)
+      (while (and (= emacs-android-widget--served-counter before)
+                  (< (float-time) deadline))
+        (accept-process-output nil 0.05)))))
+
 ;;; Minimal Loopback HTTP/1.1 Server
 
 (defun emacs-android-widget--parse-query (query)
@@ -3997,6 +3895,8 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
          ((and (equal method "GET") (equal path "/widget"))
           (let ((name (or (cdr (assoc "name" query)) "default"))
                 (theme (cdr (assoc "theme" query))))
+            (setq emacs-android-widget--served-counter
+                  (1+ emacs-android-widget--served-counter))
             (emacs-android-widget--send-json
              proc "200 OK"
              (emacs-android-widget-snapshot name theme))))
@@ -4086,13 +3986,15 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
       (progn
         (emacs-android-widget--start-server)
         (add-hook 'after-save-hook #'emacs-android-widget--on-after-save)
-        (when (boundp 'after-focus-change-function)
-          (add-function :after after-focus-change-function
-                        #'emacs-android-widget--on-focus-change)))
+        (add-hook 'kill-emacs-hook #'emacs-android-widget--on-kill-emacs)
+        (add-hook 'window-buffer-change-functions #'emacs-android-widget--on-buffer-change)
+        (add-function :after after-focus-change-function
+                      #'emacs-android-widget--on-focus-change))
     (remove-hook 'after-save-hook #'emacs-android-widget--on-after-save)
-    (when (boundp 'after-focus-change-function)
-      (remove-function after-focus-change-function
-                       #'emacs-android-widget--on-focus-change))
+    (remove-hook 'kill-emacs-hook #'emacs-android-widget--on-kill-emacs)
+    (remove-hook 'window-buffer-change-functions #'emacs-android-widget--on-buffer-change)
+    (remove-function after-focus-change-function
+                     #'emacs-android-widget--on-focus-change)
     (emacs-android-widget--stop-server)))
 
 (provide 'emacs-android-widget)
