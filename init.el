@@ -3204,6 +3204,13 @@ include `Authorization: Bearer <token>'."
   "Maximum number of characters per line sent to a widget."
   :type 'integer)
 
+(defcustom emacs-android-widget-scroll-context-lines 0
+  "Number of buffer lines to include above `window-start' when syncing scroll.
+With 0 (default), the top line of the widget matches Emacs's exact
+`window-start' reliably on all Android launchers.  Higher values allow
+scrolling upward on the home screen above Emacs's top visible line."
+  :type 'integer)
+
 (defcustom emacs-android-widget-allow-any-buffer t
   "When non-nil, unregistered widget names mirror a buffer of the same name."
   :type 'boolean)
@@ -3290,6 +3297,7 @@ When nil, automatically tries `termux-am' then `/system/bin/am' on Android."
           (line-numbers nil)
           (max-lines emacs-android-widget-max-lines)
           (preserve-colors emacs-android-widget-default-preserve-colors)
+          (sync-position t)
           (tap-mode 'open)
           on-tap
           on-open
@@ -3338,6 +3346,7 @@ Interaction options:
                    :line-numbers line-numbers
                    :max-lines max-lines
                    :preserve-colors preserve-colors
+                   :sync-position sync-position
                    :tap-mode tap-mode
                    :on-tap on-tap
                    :on-open on-open
@@ -3550,6 +3559,7 @@ DEFAULT-FG and DEFAULT-BG."
               :line-numbers nil
               :max-lines emacs-android-widget-max-lines
               :preserve-colors emacs-android-widget-default-preserve-colors
+              :sync-position t
               :tap-mode 'open))
        ((and emacs-android-widget-allow-any-buffer
              (stringp name)
@@ -3561,6 +3571,7 @@ DEFAULT-FG and DEFAULT-BG."
               :line-numbers nil
               :max-lines emacs-android-widget-max-lines
               :preserve-colors emacs-android-widget-default-preserve-colors
+              :sync-position t
               :tap-mode 'open))
        (t nil))))
 
@@ -3591,33 +3602,59 @@ DEFAULT-FG and DEFAULT-BG."
    (val val)
    (t default)))
 
-(defun emacs-android-widget--serialize-buffer-content (source max-lines include-colors)
-  "Extract up to MAX-LINES serialized line alists from buffer or string SOURCE."
+(defun emacs-android-widget--buffer-top-pos (buf)
+  "Return the top visible position for BUF (using `window-start' if shown)."
+  (let ((win (or (and (eq (window-buffer (selected-window)) buf)
+                      (selected-window))
+                 (get-buffer-window buf t))))
+    (with-current-buffer buf
+      (let ((pos (if win (window-start win) (point))))
+        (max (point-min) (min pos (point-max)))))))
+
+(defun emacs-android-widget--serialize-buffer-content (source max-lines include-colors &optional sync-position)
+  "Extract up to MAX-LINES serialized lines from buffer or string SOURCE.
+Returns a cons cell (LINES-VECTOR . SCROLL-INDEX).  When SYNC-POSITION is
+non-nil and SOURCE is a buffer, slices from Emacs's visible `window-start'
+(minus `emacs-android-widget-scroll-context-lines')."
   (let ((default-fg (emacs-android-widget--color-to-hex (face-attribute 'default :foreground nil t)))
         (default-bg (emacs-android-widget--color-to-hex (face-attribute 'default :background nil t)))
-        (lines nil))
+        (lines nil)
+        (scroll-index 0))
     (cond
      ((bufferp source)
-      (with-current-buffer source
-        (save-excursion
-          (save-restriction
-            ;; Respect narrowing so narrowed buffers mirror only the narrowed view.
-            (goto-char (point-min))
-            (let ((line-num (line-number-at-pos (point-min) t))
-                  (count 0)
-                  (done nil))
-              (while (and (not done) (< count max-lines))
-                (let* ((bol (line-beginning-position))
-                       (eol (line-end-position))
-                       (raw (buffer-substring bol eol)))
-                  (push (emacs-android-widget--serialize-line
-                         raw line-num include-colors default-fg default-bg)
-                        lines))
-                (setq count (1+ count)
-                      line-num (1+ line-num))
-                (if (= (line-end-position) (point-max))
-                    (setq done t)
-                  (forward-line 1))))))))
+      (let ((top-pos (if sync-position
+                         (emacs-android-widget--buffer-top-pos source)
+                       nil)))
+        (with-current-buffer source
+          (save-excursion
+            (save-restriction
+              ;; Respect narrowing so narrowed buffers mirror only the narrowed view.
+              (let ((min-line (line-number-at-pos (point-min) t))
+                    (start-pos (point-min)))
+                (when top-pos
+                  (goto-char top-pos)
+                  (let* ((top-line (line-number-at-pos (point) t))
+                         (ctx (max 0 emacs-android-widget-scroll-context-lines))
+                         (target-start-line (max min-line (- top-line ctx))))
+                    (setq scroll-index (- top-line target-start-line))
+                    (forward-line (- target-start-line top-line))
+                    (setq start-pos (line-beginning-position))))
+                (goto-char start-pos)
+                (let ((line-num (line-number-at-pos (point) t))
+                      (count 0)
+                      (done nil))
+                  (while (and (not done) (< count max-lines))
+                    (let* ((bol (line-beginning-position))
+                           (eol (line-end-position))
+                           (raw (buffer-substring bol eol)))
+                      (push (emacs-android-widget--serialize-line
+                             raw line-num include-colors default-fg default-bg)
+                            lines))
+                    (setq count (1+ count)
+                          line-num (1+ line-num))
+                    (if (= (line-end-position) (point-max))
+                        (setq done t)
+                      (forward-line 1))))))))))
      ((stringp source)
       (let ((raw-lines (split-string source "\n"))
             (line-num 1))
@@ -3627,7 +3664,7 @@ DEFAULT-FG and DEFAULT-BG."
                 lines)
           (setq raw-lines (cdr raw-lines)
                 line-num (1+ line-num))))))
-    (vconcat (nreverse lines))))
+    (cons (vconcat (nreverse lines)) scroll-index)))
 
 (defun emacs-android-widget-snapshot (name &optional android-theme)
   "Build the snapshot alist for widget NAME and optional ANDROID-THEME."
@@ -3667,12 +3704,18 @@ DEFAULT-FG and DEFAULT-BG."
                            (label . ,(plist-get a :label))
                            (openEmacs . ,(if (plist-get a :open-emacs) t :json-false))))
                        (plist-get spec :actions))))
-             (lines (if source
-                        (emacs-android-widget--serialize-buffer-content
-                         source max-lines include-colors)
-                      (vector `((line . 1)
-                                (text . ,(format "Buffer \"%s\" is not open." name))
-                                (spans . []))))))
+             (sync-pos (if (plist-member spec :sync-position)
+                           (plist-get spec :sync-position)
+                         t))
+             (serialized (if source
+                             (emacs-android-widget--serialize-buffer-content
+                              source max-lines include-colors sync-pos)
+                           (cons (vector `((line . 1)
+                                           (text . ,(format "Buffer \"%s\" is not open." name))
+                                           (spans . [])))
+                                 0)))
+             (lines (car serialized))
+             (scroll-index (cdr serialized)))
         `((version . 1)
           (name . ,name)
           (title . ,title)
@@ -3680,6 +3723,7 @@ DEFAULT-FG and DEFAULT-BG."
           (monospace . ,monospace)
           (fontSize . ,font-size)
           (lineNumbers . ,line-numbers)
+          (scrollIndex . ,scroll-index)
           (tapMode . ,tap-mode)
           (actions . ,actions-vec)
           (lines . ,lines))))))
@@ -3692,9 +3736,10 @@ DEFAULT-FG and DEFAULT-BG."
     (when (bufferp source)
       (pop-to-buffer-same-window source)
       (when (and (integerp line) (> line 0))
-        (goto-char (point-min))
-        (forward-line (1- line))
-        (recenter))))
+        (let ((min-line (line-number-at-pos (point-min) t)))
+          (goto-char (point-min))
+          (forward-line (max 0 (- line min-line)))
+          (recenter)))))
   t)
 
 (defun emacs-android-widget--handle-tap (payload)
@@ -3803,22 +3848,25 @@ When NAME is non-nil, hint that only widget NAME changed."
   (emacs-android-widget--push-event-clients name closing)
   (emacs-android-widget--send-broadcast-now name))
 
-(defun emacs-android-widget--record-buffer-state ()
-  "Record the current visible buffer and its modified tick."
-  (let ((buf (window-buffer (selected-window))))
+(defun emacs-android-widget--current-buffer-state ()
+  "Return (BUFFER MODIFIED-TICK WINDOW-START) for the selected window."
+  (let* ((win (selected-window))
+         (buf (window-buffer win)))
     (when (buffer-live-p buf)
-      (setq emacs-android-widget--last-buffer-state
-            (cons buf (buffer-chars-modified-tick buf))))))
+      (list buf (buffer-chars-modified-tick buf) (window-start win)))))
+
+(defun emacs-android-widget--record-buffer-state ()
+  "Record the current visible buffer, modified tick, and scroll position."
+  (when-let* ((state (emacs-android-widget--current-buffer-state)))
+    (setq emacs-android-widget--last-buffer-state state)))
 
 (defun emacs-android-widget--on-idle ()
-  "Push a refresh if the visible buffer or its contents changed while editing."
+  "Push a refresh if the visible buffer, contents, or scroll position changed."
   (when (and emacs-android-widget-mode
              emacs-android-widget-auto-refresh-hooks
              (or emacs-android-widget--event-clients
                  (emacs-android-widget--find-broadcast-program)))
-    (let* ((buf (window-buffer (selected-window)))
-           (state (and (buffer-live-p buf)
-                       (cons buf (buffer-chars-modified-tick buf)))))
+    (let ((state (emacs-android-widget--current-buffer-state)))
       (when (and state (not (equal state emacs-android-widget--last-buffer-state)))
         (emacs-android-widget--notify-now "default")))))
 
