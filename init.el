@@ -3206,14 +3206,9 @@ Set to nil for no limit."
   "Maximum number of characters per line sent to a widget."
   :type 'integer)
 
-(defcustom emacs-android-widget-scroll-context-lines nil
-  "Number of buffer lines to include above `window-start' when syncing scroll.
-When nil (default), include the whole buffer from `point-min' (up to
-`emacs-android-widget-max-lines', centering around `window-start' only
-if a buffer exceeds that limit) and scroll the widget to `window-start'.
-When an integer, start at most that many lines above `window-start'."
-  :type '(choice (const :tag "Whole buffer" nil)
-                 (integer :tag "Lines above window-start")))
+(defcustom emacs-android-widget-page-up-lines 30
+  "Number of lines to step upward when tapping the widget's `↑' button."
+  :type 'integer)
 
 (defcustom emacs-android-widget-allow-any-buffer t
   "When non-nil, unregistered widget names mirror a buffer of the same name."
@@ -3287,7 +3282,10 @@ When nil, automatically tries `termux-am' then `/system/bin/am' on Android."
   "Idle timer checking whether the active buffer changed since last push.")
 
 (defvar emacs-android-widget--last-buffer-state nil
-  "Cons of (BUFFER . MODIFIED-TICK) recorded at the last auto-push.")
+  "Cons of (BUFFER MODIFIED-TICK WINDOW-START) recorded at the last auto-push.")
+
+(defvar emacs-android-widget--up-offsets (make-hash-table :test #'equal)
+  "Hash table mapping widget name to manual upward line offset from `window-start'.")
 
 ;;;###autoload
 (cl-defun emacs-android-widget-define
@@ -3615,15 +3613,17 @@ DEFAULT-FG and DEFAULT-BG."
       (let ((pos (if win (window-start win) (point))))
         (max (point-min) (min pos (point-max)))))))
 
-(defun emacs-android-widget--serialize-buffer-content (source max-lines include-colors &optional sync-position)
+(defun emacs-android-widget--serialize-buffer-content (source max-lines include-colors &optional sync-position up-offset)
   "Extract up to MAX-LINES serialized lines from buffer or string SOURCE.
-Returns a cons cell (LINES-VECTOR . SCROLL-INDEX).  When SYNC-POSITION is
-non-nil and SOURCE is a buffer, slices from Emacs's visible `window-start'
-(minus `emacs-android-widget-scroll-context-lines')."
+Returns a plist `(:lines VEC :start-line N :has-above BOOL)'.
+When SYNC-POSITION is non-nil and SOURCE is a buffer, starts at Emacs's
+visible `window-start' minus UP-OFFSET lines so the widget jumps there
+instantly with zero scroll animation."
   (let ((default-fg (emacs-android-widget--color-to-hex (face-attribute 'default :foreground nil t)))
         (default-bg (emacs-android-widget--color-to-hex (face-attribute 'default :background nil t)))
         (lines nil)
-        (scroll-index 0))
+        (start-line 1)
+        (has-above nil))
     (cond
      ((bufferp source)
       (let ((top-pos (if sync-position
@@ -3635,19 +3635,14 @@ non-nil and SOURCE is a buffer, slices from Emacs's visible `window-start'
               ;; Respect narrowing so narrowed buffers mirror only the narrowed view.
               (let ((min-line (line-number-at-pos (point-min) t))
                     (start-pos (point-min)))
+                (setq start-line min-line)
                 (when top-pos
                   (goto-char top-pos)
                   (let* ((top-line (line-number-at-pos (point) t))
-                         (target-start-line
-                          (cond
-                           ((integerp emacs-android-widget-scroll-context-lines)
-                            (max min-line (- top-line (max 0 emacs-android-widget-scroll-context-lines))))
-                           ((or (null max-lines)
-                                (<= (count-lines (point-min) (point-max)) max-lines))
-                            min-line)
-                           (t
-                            (max min-line (- top-line (/ max-lines 2)))))))
-                    (setq scroll-index (- top-line target-start-line))
+                         (offset (max 0 (or up-offset 0)))
+                         (target-start-line (max min-line (- top-line offset))))
+                    (setq start-line target-start-line
+                          has-above (> target-start-line min-line))
                     (forward-line (- target-start-line top-line))
                     (setq start-pos (line-beginning-position))))
                 (goto-char start-pos)
@@ -3675,7 +3670,9 @@ non-nil and SOURCE is a buffer, slices from Emacs's visible `window-start'
                 lines)
           (setq raw-lines (cdr raw-lines)
                 line-num (1+ line-num))))))
-    (cons (vconcat (nreverse lines)) scroll-index)))
+    (list :lines (vconcat (nreverse lines))
+          :start-line start-line
+          :has-above has-above)))
 
 (defun emacs-android-widget-snapshot (name &optional android-theme)
   "Build the snapshot alist for widget NAME and optional ANDROID-THEME."
@@ -3708,33 +3705,43 @@ non-nil and SOURCE is a buffer, slices from Emacs's visible `window-start'
                               (plist-get spec :preserve-colors)
                               android-theme))
              (tap-mode (if (eq (plist-get spec :tap-mode) 'inline) "inline" "open"))
+             (sync-pos (if (plist-member spec :sync-position)
+                           (plist-get spec :sync-position)
+                         t))
+             (up-offset (or (gethash name emacs-android-widget--up-offsets) 0))
+             (serialized (if source
+                             (emacs-android-widget--serialize-buffer-content
+                              source max-lines include-colors sync-pos up-offset)
+                           (list :lines (vector `((line . 1)
+                                                  (text . ,(format "Buffer \"%s\" is not open." name))
+                                                  (spans . [])))
+                                 :start-line 1
+                                 :has-above nil)))
+             (lines (plist-get serialized :lines))
+             (start-line (plist-get serialized :start-line))
+             (has-above (plist-get serialized :has-above))
+             (raw-actions (plist-get spec :actions))
+             (all-actions
+              (append
+               (when (and has-above (< (length raw-actions) 3))
+                 (list '(:id "__scroll_up__" :label "↑" :open-emacs nil)))
+               raw-actions))
              (actions-vec
               (vconcat
                (mapcar (lambda (a)
                          `((id . ,(plist-get a :id))
                            (label . ,(plist-get a :label))
                            (openEmacs . ,(if (plist-get a :open-emacs) t :json-false))))
-                       (plist-get spec :actions))))
-             (sync-pos (if (plist-member spec :sync-position)
-                           (plist-get spec :sync-position)
-                         t))
-             (serialized (if source
-                             (emacs-android-widget--serialize-buffer-content
-                              source max-lines include-colors sync-pos)
-                           (cons (vector `((line . 1)
-                                           (text . ,(format "Buffer \"%s\" is not open." name))
-                                           (spans . [])))
-                                 0)))
-             (lines (car serialized))
-             (scroll-index (cdr serialized)))
+                       all-actions))))
         `((version . 1)
           (name . ,name)
+          (buffer . ,buf-name)
           (title . ,title)
           (subtitle . ,subtitle)
           (monospace . ,monospace)
           (fontSize . ,font-size)
           (lineNumbers . ,line-numbers)
-          (scrollIndex . ,scroll-index)
+          (startLine . ,start-line)
           (tapMode . ,tap-mode)
           (actions . ,actions-vec)
           (lines . ,lines))))))
@@ -3763,6 +3770,11 @@ non-nil and SOURCE is a buffer, slices from Emacs's visible `window-start'
          (open-emacs nil))
     (when spec
       (cond
+       ((equal action "__scroll_up__")
+        (let ((cur (or (gethash name emacs-android-widget--up-offsets) 0)))
+          (puthash name (+ cur (max 1 emacs-android-widget-page-up-lines))
+                   emacs-android-widget--up-offsets))
+        (setq open-emacs nil))
        ((equal action "open")
         (let ((on-open (plist-get spec :on-open)))
           (if (functionp on-open)
@@ -3855,6 +3867,9 @@ When NAME is non-nil, hint that only widget NAME changed."
 
 (defun emacs-android-widget--notify-now (&optional name closing)
   "Notify Android immediately via `/events' stream and optional `termux-am'."
+  (if (stringp name)
+      (remhash name emacs-android-widget--up-offsets)
+    (clrhash emacs-android-widget--up-offsets))
   (emacs-android-widget--record-buffer-state)
   (emacs-android-widget--push-event-clients name closing)
   (emacs-android-widget--send-broadcast-now name))
@@ -4031,6 +4046,7 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
          ((and (equal method "GET") (equal path "/widget"))
           (let ((name (or (cdr (assoc "name" query)) "default"))
                 (theme (cdr (assoc "theme" query))))
+            (remhash name emacs-android-widget--up-offsets)
             (setq emacs-android-widget--served-counter
                   (1+ emacs-android-widget--served-counter))
             (emacs-android-widget--send-json
