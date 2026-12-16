@@ -3846,6 +3846,21 @@ Automatically uses rectangle mode on image-only pages (like comics) or when
             #'dkj/pdf-enable-live-touch-selection))
 #+end_src
 
+*** Android home-screen widget
+:PROPERTIES:
+:ID:       c6454d7b-ec29-4f91-b1f7-4f0f6ce4f353
+:END:
+Loads the local =emacs-android-widget= package from =lisp/emacs-android-widget/=.
+
+#+begin_src emacs-lisp
+(use-package emacs-android-widget
+  :ensure nil
+  :load-path "lisp/emacs-android-widget"
+  :demand t
+  :config
+  (emacs-android-widget-mode 1))
+#+end_src
+
 *** Toko (prompt board on rary canvas)
 :PROPERTIES:
 :ID:       69d47c28-1f56-455d-857a-ffbf9094f85a
@@ -3893,16 +3908,4 @@ I like to keep everything in one file, but sometimes stuff needs to go in other 
 (setq noogel (concat user-emacs-directory "noogle.el"))
 (when (file-exists-p noogel)
   (load noogel))
-#+end_src
-
-** Android home-screen widget
-Loads the local =emacs-android-widget= package from =lisp/emacs-android-widget/=.
-
-#+begin_src emacs-lisp
-(use-package emacs-android-widget
-  :ensure nil
-  :load-path "lisp/emacs-android-widget"
-  :demand t
-  :config
-  (emacs-android-widget-mode 1))
 #+end_src

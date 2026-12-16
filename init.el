@@ -3192,6 +3192,13 @@ Automatically uses rectangle mode on image-only pages (like comics) or when
   (add-hook 'pdf-view-mode-hook
             #'dkj/pdf-enable-live-touch-selection))
 
+(use-package emacs-android-widget
+  :ensure nil
+  :load-path "lisp/emacs-android-widget"
+  :demand t
+  :config
+  (emacs-android-widget-mode 1))
+
 (let ((rary-dir (expand-file-name "~/.local/src/rary"))
       (toko-dir (expand-file-name "~/.local/src/toko.el"))
       (sqlite-shim-dir (expand-file-name "~/.local/src/toko-android-sqlite")))
@@ -3224,10 +3231,3 @@ Automatically uses rectangle mode on image-only pages (like comics) or when
 (setq noogel (concat user-emacs-directory "noogle.el"))
 (when (file-exists-p noogel)
   (load noogel))
-
-(use-package emacs-android-widget
-  :ensure nil
-  :load-path "lisp/emacs-android-widget"
-  :demand t
-  :config
-  (emacs-android-widget-mode 1))
