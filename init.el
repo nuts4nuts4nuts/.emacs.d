@@ -755,6 +755,7 @@ and none of its outline path headings are in EXCLUDE."
 										   ((org-agenda-files '("~/org/projects.org"))
 											(org-agenda-overriding-header "== Misc / Health ==")
 											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-prefix-format "%(dkj/format-n-breadcrumbs breadcrumbs-to-format) %s %?|e ")
 											(org-agenda-skip-function
 											 '(dkj/agenda-skip-unless-top-level '("Misc" "Health")))))))
 								   ("pr"
@@ -763,6 +764,7 @@ and none of its outline path headings are in EXCLUDE."
 										   ((org-agenda-files '("~/org/consume.org"))
 											(org-agenda-overriding-header "== Articles & Papers ==")
 											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-prefix-format "%(dkj/format-n-breadcrumbs breadcrumbs-to-format) %s %?|e ")
 											(org-agenda-skip-function
 											 '(dkj/agenda-skip-unless-top-level '("Articles" "Papers")))))))
 								   ("pa"
@@ -778,6 +780,7 @@ and none of its outline path headings are in EXCLUDE."
 										   ((org-agenda-files '("~/org/projects.org"))
 											(org-agenda-overriding-header "== Misc / Health ==")
 											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-prefix-format "%(dkj/format-n-breadcrumbs breadcrumbs-to-format) %s %?|e ")
 											(org-agenda-skip-function
 											 '(dkj/agenda-skip-unless-top-level '("Misc" "Health")))))))
 								   ("h"
@@ -2985,9 +2988,9 @@ The DWIM behaviour of this command is as follows:
   (global-set-key (kbd "<volume-down>") #'scroll-up-command)
   (global-set-key (kbd "<volume-up>") #'scroll-down-command)
   (setq org-agenda-prefix-format
-		'((agenda . "%?-12t% s")
-		  (todo . "")
-		  (tags . "")
+		'((agenda . "%?-12t%?|e % s")
+		  (todo . "%?|e ")
+		  (tags . "%?|e ")
 		  (search . "%-12:c %?|e ")))
   ;; space is at a premium so don't show the whole grid
   (setq org-agenda-use-time-grid nil)
