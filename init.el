@@ -709,15 +709,27 @@ ITEMS is a list of item definitions, where each definition is:
 (global-set-key (kbd "C-o") #'dkj/open-agenda-main-view)
 
 ;; ~/org for agenda and refile settings
-(if (file-directory-p "~/Documents/projects/tracksaretracks/design/")
-	(setq org-agenda-files '("~/org" "~/Documents/projects/tracksaretracks/design/"))
-  (setq org-agenda-files '("~/org")))
+(setq org-agenda-files '("~/org"))
 (setq org-refile-targets '((nil :maxlevel . 9) (org-agenda-files :maxlevel . 9))
 	  org-outline-path-complete-in-steps nil
 	  org-refile-use-outline-path 'file
 	  org-agenda-span 'day
 	  org-agenda-tags-todo-honor-ignore-options t
 	  org-agenda-compact-blocks t)
+
+(defun dkj/agenda-skip-unless-top-level (headings &optional exclude)
+  "Skip agenda entry unless its top-level outline heading is in HEADINGS
+and none of its outline path headings are in EXCLUDE."
+  (let ((path (org-get-outline-path)))
+	(unless (and (member (car path) headings)
+				 (not (seq-some (lambda (h) (member h exclude)) path)))
+	  (or (outline-next-heading) (point-max)))))
+
+;; Allow [[agenda:KEY][label]] links to open custom agenda views without confirmation
+(with-eval-after-load "ol"
+  (org-link-set-parameters
+   "agenda"
+   :follow (lambda (key &optional _) (org-agenda nil key))))
 
 ;; Open my custom agenda view
 (setq org-agenda-custom-commands '(("n"
@@ -726,8 +738,48 @@ ITEMS is a list of item definitions, where each definition is:
 									 (todo "" ((org-agenda-files '("~/org/inbox.org"))
 											   (org-agenda-overriding-header "== Inbox tasks ==")))
 									 (todo "BLCK" ((org-agenda-overriding-header "== Blocked tasks ==")))
-									 (tags-todo "-CONSUME/PROG" ((org-agenda-overriding-header "== TASKS in progress ==")))
-									 (tags-todo "+CONSUME/PROG" ((org-agenda-overriding-header "== READING in progress ==")))))
+									 (tags-todo "-CONSUME/PROG" ((org-agenda-overriding-header "== TASKS in progress ==")))))
+								   ("p" . "15m drill pools")
+								   ("pp"
+									"For someone else (People)"
+									((todo "TODO|PROG"
+										   ((org-agenda-files '("~/org/projects.org"))
+											(org-agenda-overriding-header "== For someone else ==")
+											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-prefix-format "%(dkj/format-n-breadcrumbs 2 1) %s %?|e ")
+											(org-agenda-skip-function
+											 '(dkj/agenda-skip-unless-top-level '("People") '("Me")))))))
+								   ("pm"
+									"Misc / Health"
+									((todo "TODO|PROG"
+										   ((org-agenda-files '("~/org/projects.org"))
+											(org-agenda-overriding-header "== Misc / Health ==")
+											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-skip-function
+											 '(dkj/agenda-skip-unless-top-level '("Misc" "Health")))))))
+								   ("pr"
+									"Articles & Papers"
+									((todo "TODO|PROG"
+										   ((org-agenda-files '("~/org/consume.org"))
+											(org-agenda-overriding-header "== Articles & Papers ==")
+											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-skip-function
+											 '(dkj/agenda-skip-unless-top-level '("Articles" "Papers")))))))
+								   ("pa"
+									"All 15m drill pools"
+									((todo "TODO|PROG"
+										   ((org-agenda-files '("~/org/projects.org"))
+											(org-agenda-overriding-header "== For someone else ==")
+											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-prefix-format "%(dkj/format-n-breadcrumbs 2 1) %s %?|e ")
+											(org-agenda-skip-function
+											 '(dkj/agenda-skip-unless-top-level '("People") '("Me")))))
+									 (todo "TODO|PROG"
+										   ((org-agenda-files '("~/org/projects.org"))
+											(org-agenda-overriding-header "== Misc / Health ==")
+											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-skip-function
+											 '(dkj/agenda-skip-unless-top-level '("Misc" "Health")))))))
 								   ("h"
 									"Next steps at home organized by sizes"
 									((tags-todo "+@home/TODO" ((org-agenda-todo-ignore-deadlines 'all)
@@ -746,18 +798,23 @@ ITEMS is a list of item definitions, where each definition is:
 ;; Agenda clockreport settings
 (setq org-agenda-clockreport-parameter-plist '(:link t :maxlevel 6 :tags t))
 
-(defun dkj/format-n-breadcrumbs (n)
-  "Formats the first and last n-1 headers for an org item for my agenda."
-  (let* ((breadcrumbs (when (derived-mode-p 'org-mode)
-						(org-get-outline-path)))
+(defun dkj/format-n-breadcrumbs (n &optional drop)
+  "Formats the first and last n-1 headers for an org item for my agenda.
+When DROP is non-nil, drop that many leading outline headers first."
+  (let* ((raw (when (derived-mode-p 'org-mode)
+				(org-get-outline-path)))
+		 (breadcrumbs (nthcdr (or drop 0) raw))
 		 (blength (length breadcrumbs))
 		 (extra (if (> blength n) '(".") '()))
-		 (first (cons (car breadcrumbs)
-					  extra))
+		 (first (if breadcrumbs
+					(cons (car breadcrumbs) extra)
+				  '()))
 		 (n1 (max (- (min blength n) 1) 0))
-		 (last-n (seq-subseq breadcrumbs
-							 (- blength n1)
-							 blength)))
+		 (last-n (if (> n1 0)
+					 (seq-subseq breadcrumbs
+								 (- blength n1)
+								 blength)
+				   '())))
 	(format "%-25.25s" (string-join (append first last-n) ">"))))
 
 ;; Number of breadcrumbs to format into my agenda prefix
@@ -779,6 +836,13 @@ ITEMS is a list of item definitions, where each definition is:
   (define-key org-agenda-mode-map (kbd "h") #'org-revert-all-org-buffers))
 
 (setq org-agenda-log-mode-items '(closed clock state))
+
+;; Notify via `alert' (macOS osx-notifier / Android notifications) when clocked time hits :Effort:
+(setq org-show-notification-handler
+      (lambda (msg)
+        (if (require 'alert nil t)
+            (alert msg :title "Org Clock" :severity 'high)
+          (message "%s" msg))))
 
 (setq org-todo-keywords
 	  '((sequence "TODO(t)" "PROG(p)" "BLCK(b)" "|" "DONE(d!)" "CNCL(c!)"))
@@ -2475,7 +2539,24 @@ double quotes."
                    :title (or (plist-get plist :title) "Agent-shell")
                    :severity 'moderate)
             nil)
-          agent-shell-notifications-close-function #'ignore)))
+          agent-shell-notifications-close-function #'ignore))
+  :config
+  (defun dkj/agent-shell-buffer-focused-p (shell-buffer)
+    "Return non-nil if SHELL-BUFFER or its viewport is the focused buffer."
+    (when (buffer-live-p shell-buffer)
+      (let ((viewport (agent-shell-viewport--buffer
+                       :shell-buffer shell-buffer
+                       :existing-only t)))
+        (seq-some
+         (lambda (frame)
+           (and (eq t (frame-focus-state frame))
+                (let ((buf (window-buffer (frame-selected-window frame))))
+                  (or (eq buf shell-buffer)
+                      (and viewport (eq buf viewport))))))
+         (frame-list)))))
+  (setq agent-shell-notifications-idle-notifications nil
+        agent-shell-notifications-shell-visible-function
+        #'dkj/agent-shell-buffer-focused-p))
 
 (define-key dkj-keys (kbd "C-d") #'agent-shell)
 
@@ -3144,1020 +3225,9 @@ Automatically uses rectangle mode on image-only pages (like comics) or when
 (when (file-exists-p noogel)
   (load noogel))
 
-;;; emacs-android-widget.el --- Mirror live Emacs buffers to an Android home-screen widget -*- lexical-binding: t; -*-
-
-;; Copyright (C) 2026
-;; Author: David Johnston
-;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1"))
-;; Keywords: convenience, tools, android
-
-;;; Commentary:
-;;
-;; Serves live Emacs buffer snapshots (with text faces, line numbers, and
-;; tap actions) over loopback HTTP for the Emacs Buffer Widget Android
-;; companion app.
-;;
-;; Quick start:
-;;
-;;   (require 'emacs-android-widget)
-;;   (emacs-android-widget-mode 1)
-;;
-;; Out of the box, configuring a widget with name "default" mirrors your
-;; current Emacs buffer, and any existing buffer name (e.g. "*Org Agenda*",
-;; "inbox.org") can be mirrored directly.  For richer widgets with custom
-;; generators, header buttons, and tap handlers, use
-;; `emacs-android-widget-define'.
-
-;;; Code:
-
-(require 'cl-lib)
-(require 'json)
-(require 'subr-x)
-(require 'url-util)
-
-(defgroup emacs-android-widget nil
-  "Mirror live Emacs buffers to an Android home-screen widget."
-  :group 'convenience
-  :prefix "emacs-android-widget-")
-
-(defcustom emacs-android-widget-host "127.0.0.1"
-  "Bind host for the loopback HTTP server."
-  :type 'string)
-
-(defcustom emacs-android-widget-port 18765
-  "TCP port for the loopback HTTP server."
-  :type 'integer)
-
-(defcustom emacs-android-widget-token nil
-  "Optional bearer token required on widget requests.
-When non-nil and non-empty, requests to `/widget' and `/tap' must
-include `Authorization: Bearer <token>'."
-  :type '(choice (const :tag "Disabled (loopback only)" nil)
-                 (string :tag "Bearer token")))
-
-(defcustom emacs-android-widget-max-lines 5000
-  "Default maximum number of buffer lines sent to a widget.
-Set to nil for no limit."
-  :type '(choice (integer :tag "Max lines")
-                 (const :tag "Unlimited" nil)))
-
-(defcustom emacs-android-widget-max-line-length 400
-  "Maximum number of characters per line sent to a widget."
-  :type 'integer)
-
-(defcustom emacs-android-widget-page-up-lines 30
-  "Number of lines to step upward when tapping the widget's `↑' button."
-  :type 'integer)
-
-(defcustom emacs-android-widget-allow-any-buffer t
-  "When non-nil, unregistered widget names mirror a buffer of the same name."
-  :type 'boolean)
-
-(defcustom emacs-android-widget-default-monospace t
-  "Default monospace setting for mirrored buffers."
-  :type 'boolean)
-
-(defcustom emacs-android-widget-default-font-size 12.5
-  "Default font size in sp for mirrored buffers."
-  :type 'number)
-
-(defcustom emacs-android-widget-default-preserve-colors 'auto
-  "Default color preservation policy for buffer faces.
-- `auto': preserve foreground/background colors only when Emacs's frame
-  background polarity matches the Android widget theme (`light'/`dark');
-  otherwise keep bold/italic/underline/strikethrough and use Material You
-  colors for readability.
-- t: always send face foreground/background colors.
-- nil: never send face colors (always use Material You colors, keeping
-  bold/italic/underline/strikethrough)."
-  :type '(choice (const :tag "Auto (match Android light/dark theme)" auto)
-                 (const :tag "Always preserve Emacs face colors" t)
-                 (const :tag "Use Material You colors only" nil)))
-
-(defcustom emacs-android-widget-broadcast-program nil
-  "Program used to notify Android to refresh widgets.
-When nil, automatically tries `termux-am' then `/system/bin/am' on Android."
-  :type '(choice (const :tag "Auto-detect" nil)
-                 (string :tag "Executable path")))
-
-(defcustom emacs-android-widget-android-package "com.emacsandroidwidget"
-  "Android package ID of the companion widget app."
-  :type 'string)
-
-(defcustom emacs-android-widget-broadcast-action "com.emacsandroidwidget.ACTION_REFRESH"
-  "Broadcast action sent to trigger an immediate widget refresh on Android."
-  :type 'string)
-
-(defcustom emacs-android-widget-refresh-debounce 0.6
-  "Debounce interval in seconds for automatic push refreshes."
-  :type 'number)
-
-(defcustom emacs-android-widget-auto-refresh-hooks t
-  "When non-nil, push widget refreshes on save and when Emacs loses focus."
-  :type 'boolean)
-
-(defvar emacs-android-widget-mode nil
-  "Non-nil when `emacs-android-widget-mode' is enabled.")
-
-(defvar emacs-android-widget--registry (make-hash-table :test #'equal)
-  "Hash table mapping widget name strings to plists.")
-
-(defvar emacs-android-widget--server nil
-  "Listening network process for the widget HTTP server.")
-
-(defvar emacs-android-widget--refresh-timer nil
-  "Debounce timer for pending Android refresh broadcasts.")
-
-(defvar emacs-android-widget--pending-refresh-names nil
-  "List of widget names awaiting a debounced refresh, or `all'.")
-
-(defvar emacs-android-widget--served-counter 0
-  "Monotonic counter incremented each time a `/widget' request is served.")
-
-(defvar emacs-android-widget--event-clients nil
-  "List of live client processes subscribed to `GET /events'.")
-
-(defvar emacs-android-widget--idle-timer nil
-  "Idle timer checking whether the active buffer changed since last push.")
-
-(defvar emacs-android-widget--last-buffer-state nil
-  "Cons of (BUFFER MODIFIED-TICK WINDOW-START) recorded at the last auto-push.")
-
-(defvar emacs-android-widget--up-offsets (make-hash-table :test #'equal)
-  "Hash table mapping widget name to manual upward line offset from `window-start'.")
-
-;;;###autoload
-(cl-defun emacs-android-widget-define
-    (name &key
-          buffer
-          generator
-          title
-          subtitle
-          (monospace emacs-android-widget-default-monospace)
-          (font-size emacs-android-widget-default-font-size)
-          (line-numbers nil)
-          (max-lines emacs-android-widget-max-lines)
-          (preserve-colors emacs-android-widget-default-preserve-colors)
-          (sync-position t)
-          (tap-mode 'open)
-          on-tap
-          on-open
-          actions)
-  "Register a named Android home-screen widget.
-
-NAME is a string or symbol identifying the widget (configured in the
-Android companion app).
-
-Content source (at least one of BUFFER or GENERATOR should be provided):
-- BUFFER: a buffer object, buffer name string, or 0-arg function returning
-  a buffer.
-- GENERATOR: a 0-arg function returning either a buffer or a (possibly
-  propertized) string.  When both BUFFER and GENERATOR are supplied,
-  GENERATOR is called first and then BUFFER is mirrored.
-
-Display options:
-- TITLE: string or 0-arg function (defaults to the mirrored buffer name).
-- SUBTITLE: string or 0-arg function (defaults to current HH:MM time).
-- MONOSPACE: non-nil to render in monospace font.
-- FONT-SIZE: font size in Android sp.
-- LINE-NUMBERS: non-nil to show line numbers.
-- MAX-LINES: maximum lines included in the snapshot.
-- PRESERVE-COLORS: `auto', t, or nil (see
-  `emacs-android-widget-default-preserve-colors').
-
-Interaction options:
-- TAP-MODE: `open' (default, taps may launch Emacs via trampoline activity)
-  or `inline' (taps stay in background via broadcast with zero activity flash).
-- ON-TAP: function `(lambda (line text) ...)' invoked when a buffer line is
-  tapped.  May return a plist `(:open-emacs t|nil)' or a boolean (non-nil
-  opens Emacs).  Defaults to jumping to LINE in the mirrored buffer and
-  opening Emacs.
-- ON-OPEN: 0-arg function invoked when the header title is tapped.
-- ACTIONS: list of header button specs, each a plist:
-  `(:id \"id\" :label \"+\" :handler fn :open-emacs t|nil)'."
-  (let ((key (if (symbolp name) (symbol-name name) name)))
-    (puthash key
-             (list :name key
-                   :buffer buffer
-                   :generator generator
-                   :title title
-                   :subtitle subtitle
-                   :monospace monospace
-                   :font-size font-size
-                   :line-numbers line-numbers
-                   :max-lines max-lines
-                   :preserve-colors preserve-colors
-                   :sync-position sync-position
-                   :tap-mode tap-mode
-                   :on-tap on-tap
-                   :on-open on-open
-                   :actions actions)
-             emacs-android-widget--registry)
-    key))
-
-(defun emacs-android-widget-undefine (name)
-  "Remove registered widget NAME."
-  (let ((key (if (symbolp name) (symbol-name name) name)))
-    (remhash key emacs-android-widget--registry)))
-
-(defun emacs-android-widget-list-names ()
-  "Return sorted list of registered widget names."
-  (let (names)
-    (maphash (lambda (k _v) (push k names)) emacs-android-widget--registry)
-    (sort names #'string<)))
-
-(defun emacs-android-widget-generate-token ()
-  "Generate a random hex bearer token and return it."
-  (let ((chars "0123456789abcdef")
-        (out (make-string 32 ?0)))
-    (dotimes (i 32)
-      (aset out i (aref chars (random 16))))
-    out))
-
-;;; Face & Buffer Serialization
-
-(defun emacs-android-widget--emacs-theme-polarity ()
-  "Return \"dark\" or \"light\" based on the current Emacs frame."
-  (let ((mode (or (frame-parameter nil 'background-mode)
-                  (and (boundp 'frame-background-mode) frame-background-mode)
-                  'light)))
-    (if (eq mode 'dark) "dark" "light")))
-
-(defun emacs-android-widget--color-to-hex (color)
-  "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if unspecified."
-  (when (and (stringp color)
-             (not (string-empty-p color))
-             (not (member color '("unspecified" "unspecified-fg" "unspecified-bg" "none"))))
-    (cond
-     ((string-match-p "\\`#[0-9a-fA-F]\\{6\\}\\'" color)
-      (upcase color))
-     ((string-match-p "\\`#[0-9a-fA-F]\\{3\\}\\'" color)
-      (upcase (format "#%c%c%c%c%c%c"
-                      (aref color 1) (aref color 1)
-                      (aref color 2) (aref color 2)
-                      (aref color 3) (aref color 3))))
-     ((string-match-p "\\`#[0-9a-fA-F]\\{12\\}\\'" color)
-      (upcase (format "#%s%s%s"
-                      (substring color 1 3)
-                      (substring color 5 7)
-                      (substring color 9 11))))
-     (t
-      (when-let* ((rgb (color-values color)))
-        (upcase (format "#%02X%02X%02X"
-                        (ash (nth 0 rgb) -8)
-                        (ash (nth 1 rgb) -8)
-                        (ash (nth 2 rgb) -8))))))))
-
-(defun emacs-android-widget--merge-face-spec (spec acc)
-  "Resolve face SPEC into plist ACC (:fg :bg :bold :italic :underline :strike)."
-  (cond
-   ((null spec) acc)
-   ((symbolp spec)
-    (if (facep spec)
-        (let ((fg (face-attribute spec :foreground nil t))
-              (bg (face-attribute spec :background nil t))
-              (wt (face-attribute spec :weight nil t))
-              (sl (face-attribute spec :slant nil t))
-              (ul (face-attribute spec :underline nil t))
-              (st (face-attribute spec :strike-through nil t)))
-          (when (and (not (plist-get acc :fg)) (stringp fg))
-            (setq acc (plist-put acc :fg fg)))
-          (when (and (not (plist-get acc :bg)) (stringp bg))
-            (setq acc (plist-put acc :bg bg)))
-          (when (and (not (plist-get acc :bold))
-                     (memq wt '(bold extra-bold ultra-bold semi-bold)))
-            (setq acc (plist-put acc :bold t)))
-          (when (and (not (plist-get acc :italic))
-                     (memq sl '(italic oblique)))
-            (setq acc (plist-put acc :italic t)))
-          (when (and (not (plist-get acc :underline))
-                     ul (not (eq ul 'unspecified)))
-            (setq acc (plist-put acc :underline t)))
-          (when (and (not (plist-get acc :strike))
-                     st (not (eq st 'unspecified)))
-            (setq acc (plist-put acc :strike t)))
-          acc)
-      acc))
-   ((and (consp spec) (keywordp (car spec)))
-    ;; Inline attribute plist, e.g. (:foreground "red" :weight bold)
-    (let ((fg (plist-get spec :foreground))
-          (bg (plist-get spec :background))
-          (wt (plist-get spec :weight))
-          (sl (plist-get spec :slant))
-          (ul (plist-get spec :underline))
-          (st (plist-get spec :strike-through))
-          (inh (plist-get spec :inherit)))
-      (when (and (not (plist-get acc :fg)) (stringp fg))
-        (setq acc (plist-put acc :fg fg)))
-      (when (and (not (plist-get acc :bg)) (stringp bg))
-        (setq acc (plist-put acc :bg bg)))
-      (when (and (not (plist-get acc :bold))
-                 (memq wt '(bold extra-bold ultra-bold semi-bold)))
-        (setq acc (plist-put acc :bold t)))
-      (when (and (not (plist-get acc :italic))
-                 (memq sl '(italic oblique)))
-        (setq acc (plist-put acc :italic t)))
-      (when (and (not (plist-get acc :underline)) ul)
-        (setq acc (plist-put acc :underline t)))
-      (when (and (not (plist-get acc :strike)) st)
-        (setq acc (plist-put acc :strike t)))
-      (when inh
-        (setq acc (emacs-android-widget--merge-face-spec inh acc)))
-      acc))
-   ((and (consp spec) (eq (car spec) 'foreground-color) (stringp (cdr spec)))
-    (if (plist-get acc :fg) acc (plist-put acc :fg (cdr spec))))
-   ((and (consp spec) (eq (car spec) 'background-color) (stringp (cdr spec)))
-    (if (plist-get acc :bg) acc (plist-put acc :bg (cdr spec))))
-   ((listp spec)
-    (dolist (item spec)
-      (setq acc (emacs-android-widget--merge-face-spec item acc)))
-    acc)
-   (t acc)))
-
-(defun emacs-android-widget--utf16-len (str)
-  "Return the number of UTF-16 code units in STR."
-  (let ((units 0)
-        (len (length str))
-        (i 0))
-    (while (< i len)
-      (let ((ch (aref str i)))
-        (setq units (+ units (if (> ch #xFFFF) 2 1)))
-        (setq i (1+ i))))
-    units))
-
-(defun emacs-android-widget--serialize-line (line-str line-num include-colors default-fg default-bg)
-  "Serialize LINE-STR at LINE-NUM into an alist suitable for JSON encoding.
-When INCLUDE-COLORS is non-nil, include resolved hex colors distinct from
-DEFAULT-FG and DEFAULT-BG."
-  (let* ((truncated (if (> (length line-str) emacs-android-widget-max-line-length)
-                        (substring line-str 0 emacs-android-widget-max-line-length)
-                      line-str))
-         (len (length truncated))
-         (pos 0)
-         (utf16-pos 0)
-         (spans nil))
-    (while (< pos len)
-      (let* ((next (or (next-single-property-change pos 'face truncated) len))
-             (next-fl (or (next-single-property-change pos 'font-lock-face truncated) len))
-             (end (min next next-fl))
-             (seg (substring truncated pos end))
-             (seg-u16 (emacs-android-widget--utf16-len seg))
-             (face-val (or (get-text-property pos 'face truncated)
-                           (get-text-property pos 'font-lock-face truncated))))
-        (when face-val
-          (let* ((resolved (emacs-android-widget--merge-face-spec face-val nil))
-                 (fg (and include-colors
-                          (emacs-android-widget--color-to-hex (plist-get resolved :fg))))
-                 (bg (and include-colors
-                          (emacs-android-widget--color-to-hex (plist-get resolved :bg))))
-                 (fg (and fg (not (equal fg default-fg)) fg))
-                 (bg (and bg (not (equal bg default-bg)) bg))
-                 (bold (and (plist-get resolved :bold) t))
-                 (italic (and (plist-get resolved :italic) t))
-                 (underline (and (plist-get resolved :underline) t))
-                 (strike (and (plist-get resolved :strike) t)))
-            (when (or fg bg bold italic underline strike)
-              (let ((span `((start . ,utf16-pos)
-                            (end . ,(+ utf16-pos seg-u16)))))
-                (when fg (push `(fg . ,fg) span))
-                (when bg (push `(bg . ,bg) span))
-                (when bold (push `(bold . t) span))
-                (when italic (push `(italic . t) span))
-                (when underline (push `(underline . t) span))
-                (when strike (push `(strike . t) span))
-                (push (nreverse span) spans)))))
-        (setq utf16-pos (+ utf16-pos seg-u16)
-              pos end)))
-    `((line . ,line-num)
-      (text . ,(substring-no-properties truncated))
-      (spans . ,(vconcat (nreverse spans))))))
-
-(defun emacs-android-widget--should-preserve-colors (policy android-theme)
-  "Return non-nil if face colors should be emitted for POLICY and ANDROID-THEME."
-  (cond
-   ((eq policy t) t)
-   ((null policy) nil)
-   ((eq policy 'auto)
-    (if (member android-theme '("light" "dark"))
-        (equal android-theme (emacs-android-widget--emacs-theme-polarity))
-      t))
-   (t nil)))
-
-(defun emacs-android-widget--resolve-spec (name)
-  "Return widget spec plist for NAME, or synthesize a fallback buffer spec."
-  (or (gethash name emacs-android-widget--registry)
-      (cond
-       ((equal name "default")
-        (list :name "default"
-              :buffer (lambda () (window-buffer (selected-window)))
-              :title "Emacs"
-              :subtitle (lambda ()
-                          (format "%s · %s"
-                                  (buffer-name (window-buffer (selected-window)))
-                                  (format-time-string "%H:%M")))
-              :monospace emacs-android-widget-default-monospace
-              :font-size emacs-android-widget-default-font-size
-              :line-numbers nil
-              :max-lines emacs-android-widget-max-lines
-              :preserve-colors emacs-android-widget-default-preserve-colors
-              :sync-position t
-              :tap-mode 'open))
-       ((and emacs-android-widget-allow-any-buffer
-             (stringp name)
-             (get-buffer name))
-        (list :name name
-              :buffer name
-              :monospace emacs-android-widget-default-monospace
-              :font-size emacs-android-widget-default-font-size
-              :line-numbers nil
-              :max-lines emacs-android-widget-max-lines
-              :preserve-colors emacs-android-widget-default-preserve-colors
-              :sync-position t
-              :tap-mode 'open))
-       (t nil))))
-
-(defun emacs-android-widget--resolve-buffer (spec)
-  "Return a buffer or string for widget SPEC."
-  (let* ((gen (plist-get spec :generator))
-         (buf-spec (plist-get spec :buffer))
-         (gen-res (when (functionp gen) (funcall gen))))
-    (cond
-     (buf-spec
-      (cond
-       ((bufferp buf-spec) (and (buffer-live-p buf-spec) buf-spec))
-       ((stringp buf-spec) (get-buffer buf-spec))
-       ((functionp buf-spec)
-        (let ((res (funcall buf-spec)))
-          (cond ((bufferp res) (and (buffer-live-p res) res))
-                ((stringp res) (get-buffer res))
-                (t nil))))
-       (t nil)))
-     ((bufferp gen-res) (and (buffer-live-p gen-res) gen-res))
-     ((stringp gen-res) gen-res)
-     (t nil))))
-
-(defun emacs-android-widget--eval-field (val default)
-  "Evaluate VAL if it is a function, else return VAL or DEFAULT."
-  (cond
-   ((functionp val) (funcall val))
-   (val val)
-   (t default)))
-
-(defun emacs-android-widget--buffer-top-pos (buf)
-  "Return the top visible position for BUF (using `window-start' if shown)."
-  (let ((win (or (and (eq (window-buffer (selected-window)) buf)
-                      (selected-window))
-                 (get-buffer-window buf t))))
-    (with-current-buffer buf
-      (let ((pos (if win (window-start win) (point))))
-        (max (point-min) (min pos (point-max)))))))
-
-(defun emacs-android-widget--serialize-buffer-content (source max-lines include-colors &optional sync-position up-offset)
-  "Extract up to MAX-LINES serialized lines from buffer or string SOURCE.
-Returns a plist `(:lines VEC :start-line N :has-above BOOL)'.
-When SYNC-POSITION is non-nil and SOURCE is a buffer, starts at Emacs's
-visible `window-start' minus UP-OFFSET lines so the widget jumps there
-instantly with zero scroll animation."
-  (let ((default-fg (emacs-android-widget--color-to-hex (face-attribute 'default :foreground nil t)))
-        (default-bg (emacs-android-widget--color-to-hex (face-attribute 'default :background nil t)))
-        (lines nil)
-        (start-line 1)
-        (has-above nil))
-    (cond
-     ((bufferp source)
-      (let ((top-pos (if sync-position
-                         (emacs-android-widget--buffer-top-pos source)
-                       nil)))
-        (with-current-buffer source
-          (save-excursion
-            (save-restriction
-              ;; Respect narrowing so narrowed buffers mirror only the narrowed view.
-              (let ((min-line (line-number-at-pos (point-min) t))
-                    (start-pos (point-min)))
-                (setq start-line min-line)
-                (when top-pos
-                  (goto-char top-pos)
-                  (let* ((top-line (line-number-at-pos (point) t))
-                         (offset (max 0 (or up-offset 0)))
-                         (target-start-line (max min-line (- top-line offset))))
-                    (setq start-line target-start-line
-                          has-above (> target-start-line min-line))
-                    (forward-line (- target-start-line top-line))
-                    (setq start-pos (line-beginning-position))))
-                (goto-char start-pos)
-                (let ((line-num (line-number-at-pos (point) t))
-                      (count 0)
-                      (done nil))
-                  (while (and (not done) (or (null max-lines) (< count max-lines)))
-                    (let* ((bol (line-beginning-position))
-                           (eol (line-end-position))
-                           (raw (buffer-substring bol eol)))
-                      (push (emacs-android-widget--serialize-line
-                             raw line-num include-colors default-fg default-bg)
-                            lines))
-                    (setq count (1+ count)
-                          line-num (1+ line-num))
-                    (if (= (line-end-position) (point-max))
-                        (setq done t)
-                      (forward-line 1))))))))))
-     ((stringp source)
-      (let ((raw-lines (split-string source "\n"))
-            (line-num 1))
-        (while (and raw-lines (or (null max-lines) (<= line-num max-lines)))
-          (push (emacs-android-widget--serialize-line
-                 (car raw-lines) line-num include-colors default-fg default-bg)
-                lines)
-          (setq raw-lines (cdr raw-lines)
-                line-num (1+ line-num))))))
-    (list :lines (vconcat (nreverse lines))
-          :start-line start-line
-          :has-above has-above)))
-
-(defun emacs-android-widget-snapshot (name &optional android-theme)
-  "Build the snapshot alist for widget NAME and optional ANDROID-THEME."
-  (let ((spec (emacs-android-widget--resolve-spec name)))
-    (if (null spec)
-        `((version . 1)
-          (name . ,name)
-          (title . ,name)
-          (subtitle . "Not found")
-          (monospace . t)
-          (fontSize . ,emacs-android-widget-default-font-size)
-          (lineNumbers . :json-false)
-          (tapMode . "open")
-          (actions . [])
-          (lines . [((line . 1)
-                     (text . ,(format "No widget or buffer named \"%s\"." name))
-                     (spans . []))]))
-      (let* ((source (emacs-android-widget--resolve-buffer spec))
-             (buf-name (cond ((bufferp source) (buffer-name source))
-                             (t name)))
-             (title (emacs-android-widget--eval-field (plist-get spec :title) buf-name))
-             (subtitle (emacs-android-widget--eval-field
-                        (plist-get spec :subtitle)
-                        (format-time-string "%H:%M")))
-             (monospace (if (plist-get spec :monospace) t :json-false))
-             (font-size (or (plist-get spec :font-size) emacs-android-widget-default-font-size))
-             (line-numbers (if (plist-get spec :line-numbers) t :json-false))
-             (max-lines (or (plist-get spec :max-lines) emacs-android-widget-max-lines))
-             (include-colors (emacs-android-widget--should-preserve-colors
-                              (plist-get spec :preserve-colors)
-                              android-theme))
-             (tap-mode (if (eq (plist-get spec :tap-mode) 'inline) "inline" "open"))
-             (sync-pos (if (plist-member spec :sync-position)
-                           (plist-get spec :sync-position)
-                         t))
-             (up-offset (or (gethash name emacs-android-widget--up-offsets) 0))
-             (serialized (if source
-                             (emacs-android-widget--serialize-buffer-content
-                              source max-lines include-colors sync-pos up-offset)
-                           (list :lines (vector `((line . 1)
-                                                  (text . ,(format "Buffer \"%s\" is not open." name))
-                                                  (spans . [])))
-                                 :start-line 1
-                                 :has-above nil)))
-             (lines (plist-get serialized :lines))
-             (start-line (plist-get serialized :start-line))
-             (has-above (plist-get serialized :has-above))
-             (raw-actions (plist-get spec :actions))
-             (all-actions
-              (append
-               (when (and has-above (< (length raw-actions) 3))
-                 (list '(:id "__scroll_up__" :label "↑" :open-emacs nil)))
-               raw-actions))
-             (actions-vec
-              (vconcat
-               (mapcar (lambda (a)
-                         `((id . ,(plist-get a :id))
-                           (label . ,(plist-get a :label))
-                           (openEmacs . ,(if (plist-get a :open-emacs) t :json-false))))
-                       all-actions))))
-        `((version . 1)
-          (name . ,name)
-          (buffer . ,buf-name)
-          (title . ,title)
-          (subtitle . ,subtitle)
-          (monospace . ,monospace)
-          (fontSize . ,font-size)
-          (lineNumbers . ,line-numbers)
-          (startLine . ,start-line)
-          (tapMode . ,tap-mode)
-          (actions . ,actions-vec)
-          (lines . ,lines))))))
-
-;;; Tap Dispatch
-
-(defun emacs-android-widget--default-open-buffer (spec &optional line)
-  "Switch Emacs to SPEC's buffer and optionally jump to LINE."
-  (let ((source (emacs-android-widget--resolve-buffer spec)))
-    (when (bufferp source)
-      (pop-to-buffer-same-window source)
-      (when (and (integerp line) (> line 0))
-        (let ((min-line (line-number-at-pos (point-min) t)))
-          (goto-char (point-min))
-          (forward-line (max 0 (- line min-line)))
-          (recenter)))))
-  t)
-
-(defun emacs-android-widget--handle-tap (payload)
-  "Execute tap PAYLOAD alist and return response alist."
-  (let* ((name (or (alist-get 'widget payload) "default"))
-         (action (alist-get 'action payload))
-         (line (alist-get 'line payload))
-         (theme (alist-get 'theme payload))
-         (spec (emacs-android-widget--resolve-spec name))
-         (open-emacs nil))
-    (when spec
-      (cond
-       ((equal action "__scroll_up__")
-        (let ((cur (or (gethash name emacs-android-widget--up-offsets) 0)))
-          (puthash name (+ cur (max 1 emacs-android-widget-page-up-lines))
-                   emacs-android-widget--up-offsets))
-        (setq open-emacs nil))
-       ((equal action "open")
-        (let ((on-open (plist-get spec :on-open)))
-          (if (functionp on-open)
-              (let ((res (funcall on-open)))
-                (setq open-emacs (if (and (listp res) (plist-member res :open-emacs))
-                                     (plist-get res :open-emacs)
-                                   t)))
-            (emacs-android-widget--default-open-buffer spec)
-            (setq open-emacs t))))
-       ((and (stringp action) (not (string-empty-p action)))
-        (when-let* ((act (cl-find-if (lambda (a) (equal (plist-get a :id) action))
-                                     (plist-get spec :actions))))
-          (let* ((handler (plist-get act :handler))
-                 (default-open (plist-get act :open-emacs))
-                 (res (when (functionp handler) (funcall handler))))
-            (setq open-emacs
-                  (if (and (listp res) (plist-member res :open-emacs))
-                      (plist-get res :open-emacs)
-                    default-open)))))
-       ((and (integerp line) (> line 0))
-        (let ((on-tap (plist-get spec :on-tap)))
-          (if (functionp on-tap)
-              (let* ((source (emacs-android-widget--resolve-buffer spec))
-                     (line-text
-                      (cond
-                       ((bufferp source)
-                        (with-current-buffer source
-                          (save-excursion
-                            (goto-char (point-min))
-                            (forward-line (1- line))
-                            (buffer-substring-no-properties
-                             (line-beginning-position)
-                             (line-end-position)))))
-                       ((stringp source)
-                        (let ((s (nth (1- line) (split-string source "\n"))))
-                          (and s (substring-no-properties s))))))
-                     (res (funcall on-tap line line-text)))
-                (setq open-emacs
-                      (cond
-                       ((and (listp res) (plist-member res :open-emacs))
-                        (plist-get res :open-emacs))
-                       ((eq (plist-get spec :tap-mode) 'inline)
-                        (and res t))
-                       (t (and res t)))))
-            (emacs-android-widget--default-open-buffer spec line)
-            (setq open-emacs t))))))
-    `((ok . t)
-      (openEmacs . ,(if open-emacs t :json-false))
-      (snapshot . ,(emacs-android-widget-snapshot name theme)))))
-
-;;; Push Refresh to Android (/events stream + optional termux-am broadcast)
-
-(defun emacs-android-widget--find-broadcast-program ()
-  "Return the command used to send Android broadcasts, or nil."
-  (or emacs-android-widget-broadcast-program
-      (and (eq system-type 'android)
-           (executable-find "termux-am"))))
-
-(defun emacs-android-widget--send-broadcast-now (&optional name)
-  "Send an asynchronous Android broadcast requesting widget refresh.
-When NAME is non-nil, hint that only widget NAME changed."
-  (when-let* ((prog (emacs-android-widget--find-broadcast-program)))
-    (let* ((component (format "%s/.EmacsWidgetProvider"
-                              emacs-android-widget-android-package))
-           (args (append (list "broadcast"
-                               "-n" component
-                               "-a" emacs-android-widget-broadcast-action)
-                         (when (stringp name)
-                           (list "--es" "widget" name)))))
-      (ignore-errors
-        (apply #'start-process "emacs-android-widget-broadcast" nil prog args)))))
-
-(defun emacs-android-widget--push-event-clients (&optional name closing)
-  "Write a refresh NDJSON line to all connected `/events' clients."
-  (let* ((json-encoding-pretty-print nil)
-         (payload `((event . "refresh")
-                    ,@(when (stringp name) `((widget . ,name)))
-                    ,@(when closing `((closing . t)))))
-         (line (concat (encode-coding-string (json-encode payload) 'utf-8) "\n"))
-         (alive nil))
-    (dolist (p emacs-android-widget--event-clients)
-      (when (process-live-p p)
-        (condition-case nil
-            (progn
-              (process-send-string p line)
-              (push p alive))
-          (error
-           (ignore-errors (delete-process p))))))
-    (setq emacs-android-widget--event-clients (nreverse alive))))
-
-(defun emacs-android-widget--notify-now (&optional name closing)
-  "Notify Android immediately via `/events' stream and optional `termux-am'."
-  (if (stringp name)
-      (remhash name emacs-android-widget--up-offsets)
-    (clrhash emacs-android-widget--up-offsets))
-  (emacs-android-widget--record-buffer-state)
-  (emacs-android-widget--push-event-clients name closing)
-  (emacs-android-widget--send-broadcast-now name))
-
-(defun emacs-android-widget--current-buffer-state ()
-  "Return (BUFFER MODIFIED-TICK WINDOW-START) for the selected window."
-  (let* ((win (selected-window))
-         (buf (window-buffer win)))
-    (when (buffer-live-p buf)
-      (list buf (buffer-chars-modified-tick buf) (window-start win)))))
-
-(defun emacs-android-widget--record-buffer-state ()
-  "Record the current visible buffer, modified tick, and scroll position."
-  (when-let* ((state (emacs-android-widget--current-buffer-state)))
-    (setq emacs-android-widget--last-buffer-state state)))
-
-(defun emacs-android-widget--on-idle ()
-  "Push a refresh if the visible buffer, contents, or scroll position changed."
-  (when (and emacs-android-widget-mode
-             emacs-android-widget-auto-refresh-hooks
-             (or emacs-android-widget--event-clients
-                 (emacs-android-widget--find-broadcast-program)))
-    (let ((state (emacs-android-widget--current-buffer-state)))
-      (when (and state (not (equal state emacs-android-widget--last-buffer-state)))
-        (emacs-android-widget--notify-now "default")))))
-
-;;;###autoload
-(defun emacs-android-widget-refresh (&optional name immediate)
-  "Notify the Android companion app to refresh widget NAME (or all widgets).
-Unless IMMEDIATE is non-nil, rapid calls are debounced by
-`emacs-android-widget-refresh-debounce' seconds."
-  (interactive)
-  (let ((key (cond ((null name) nil)
-                   ((symbolp name) (symbol-name name))
-                   (t name))))
-    (if immediate
-        (emacs-android-widget--notify-now key)
-      (cond
-       ((null key) (setq emacs-android-widget--pending-refresh-names 'all))
-       ((eq emacs-android-widget--pending-refresh-names 'all) nil)
-       (t (cl-pushnew key emacs-android-widget--pending-refresh-names :test #'equal)))
-      (when (timerp emacs-android-widget--refresh-timer)
-        (cancel-timer emacs-android-widget--refresh-timer))
-      (setq emacs-android-widget--refresh-timer
-            (run-with-timer
-             emacs-android-widget-refresh-debounce
-             nil
-             #'emacs-android-widget--flush-refresh)))))
-
-(defun emacs-android-widget--flush-refresh ()
-  "Flush pending debounced Android widget refresh notifications."
-  (setq emacs-android-widget--refresh-timer nil)
-  (let ((pending emacs-android-widget--pending-refresh-names))
-    (setq emacs-android-widget--pending-refresh-names nil)
-    (cond
-     ((eq pending 'all)
-      (emacs-android-widget--notify-now nil))
-     ((listp pending)
-      (if (> (length pending) 1)
-          (emacs-android-widget--notify-now nil)
-        (dolist (name pending)
-          (emacs-android-widget--notify-now name)))))))
-
-(defun emacs-android-widget--on-focus-change ()
-  "Push a widget refresh when Emacs loses focus (e.g. returning to home screen)."
-  (when (and emacs-android-widget-mode
-             emacs-android-widget-auto-refresh-hooks
-             (not (frame-focus-state)))
-    (emacs-android-widget-refresh nil t)))
-
-(defun emacs-android-widget--on-after-save ()
-  "Push a debounced widget refresh after saving a buffer."
-  (when (and emacs-android-widget-mode
-             emacs-android-widget-auto-refresh-hooks)
-    (emacs-android-widget-refresh)))
-
-(defun emacs-android-widget--on-buffer-change (&rest _)
-  "Push a debounced widget refresh when the visible buffer changes."
-  (when (and emacs-android-widget-mode
-             emacs-android-widget-auto-refresh-hooks)
-    (emacs-android-widget-refresh "default")))
-
-(defun emacs-android-widget--on-kill-emacs ()
-  "Push a final widget refresh and briefly serve the fetch before Emacs exits."
-  (when (and emacs-android-widget-mode
-             emacs-android-widget-auto-refresh-hooks
-             (process-live-p emacs-android-widget--server)
-             (or emacs-android-widget--event-clients
-                 (emacs-android-widget--find-broadcast-program)))
-    (let ((before emacs-android-widget--served-counter)
-          (deadline (+ (float-time) 0.8)))
-      (emacs-android-widget--notify-now nil t)
-      (while (and (= emacs-android-widget--served-counter before)
-                  (< (float-time) deadline))
-        (accept-process-output nil 0.03)))))
-
-;;; Minimal Loopback HTTP/1.1 Server
-
-(defun emacs-android-widget--parse-query (query)
-  "Parse URL QUERY string into an alist of decoded (KEY . VALUE) pairs."
-  (when (and query (not (string-empty-p query)))
-    (mapcar (lambda (pair)
-              (let ((parts (split-string pair "=")))
-                (cons (url-unhex-string (car parts) t)
-                      (url-unhex-string (mapconcat #'identity (cdr parts) "=") t))))
-            (split-string query "&" t))))
-
-(defun emacs-android-widget--authorized-p (headers)
-  "Return non-nil if request HEADERS satisfy `emacs-android-widget-token'."
-  (if (or (null emacs-android-widget-token)
-          (string-empty-p emacs-android-widget-token))
-      t
-    (let ((auth (cdr (assoc-string "authorization" headers t))))
-      (and (stringp auth)
-           (string= auth (concat "Bearer " emacs-android-widget-token))))))
-
-(defun emacs-android-widget--send-json (proc status data)
-  "Send HTTP response with STATUS string and JSON-encoded DATA to PROC."
-  (when (process-live-p proc)
-    (let* ((json-encoding-pretty-print nil)
-           (body (encode-coding-string (json-encode data) 'utf-8))
-           (resp (concat (format "HTTP/1.1 %s\r\n" status)
-                         "Content-Type: application/json; charset=utf-8\r\n"
-                         (format "Content-Length: %d\r\n" (string-bytes body))
-                         "Cache-Control: no-store\r\n"
-                         "Connection: close\r\n\r\n"
-                         body)))
-      (process-send-string proc resp)
-      (delete-process proc))))
-
-(defun emacs-android-widget--attach-event-client (proc)
-  "Upgrade PROC to a long-lived NDJSON `/events' push subscriber."
-  (when (process-live-p proc)
-    (set-process-filter proc #'ignore)
-    (set-process-sentinel
-     proc
-     (lambda (p _ev)
-       (setq emacs-android-widget--event-clients
-             (delq p emacs-android-widget--event-clients))))
-    ;; Cap subscriber count so stale connections can never accumulate.
-    (while (>= (length emacs-android-widget--event-clients) 8)
-      (let ((oldest (car (last emacs-android-widget--event-clients))))
-        (setq emacs-android-widget--event-clients
-              (delq oldest emacs-android-widget--event-clients))
-        (ignore-errors (delete-process oldest))))
-    (push proc emacs-android-widget--event-clients)
-    (process-send-string
-     proc
-     (concat "HTTP/1.1 200 OK\r\n"
-             "Content-Type: application/x-ndjson; charset=utf-8\r\n"
-             "Cache-Control: no-store\r\n"
-             "Connection: keep-alive\r\n\r\n"
-             "{\"event\":\"connected\"}\n"))))
-
-(defun emacs-android-widget--dispatch-http (proc method target headers body)
-  "Dispatch a parsed HTTP request on PROC."
-  (let* ((split (split-string target "?" nil))
-         (path (car split))
-         (query (emacs-android-widget--parse-query (cadr split))))
-    (condition-case err
-        (cond
-         ((and (equal method "GET") (equal path "/health"))
-          (emacs-android-widget--send-json
-           proc "200 OK"
-           `((ok . t)
-             (emacs . ,emacs-version)
-             (widgets . ,(vconcat (emacs-android-widget-list-names))))))
-         ((not (emacs-android-widget--authorized-p headers))
-          (emacs-android-widget--send-json
-           proc "401 Unauthorized"
-           `((ok . :json-false) (error . "unauthorized"))))
-         ((and (equal method "GET") (equal path "/events"))
-          (emacs-android-widget--attach-event-client proc))
-         ((and (equal method "GET") (equal path "/widget"))
-          (let ((name (or (cdr (assoc "name" query)) "default"))
-                (theme (cdr (assoc "theme" query))))
-            (remhash name emacs-android-widget--up-offsets)
-            (setq emacs-android-widget--served-counter
-                  (1+ emacs-android-widget--served-counter))
-            (emacs-android-widget--send-json
-             proc "200 OK"
-             (emacs-android-widget-snapshot name theme))))
-         ((and (equal method "POST") (equal path "/tap"))
-          (let* ((json-object-type 'alist)
-                 (json-array-type 'list)
-                 (json-key-type 'symbol)
-                 (payload (if (string-empty-p (string-trim body))
-                              nil
-                            (json-read-from-string body))))
-            (emacs-android-widget--send-json
-             proc "200 OK"
-             (emacs-android-widget--handle-tap payload))))
-         (t
-          (emacs-android-widget--send-json
-           proc "404 Not Found"
-           `((ok . :json-false) (error . "not_found")))))
-      (error
-       (emacs-android-widget--send-json
-        proc "500 Internal Server Error"
-        `((ok . :json-false) (error . ,(error-message-string err))))))))
-
-(defun emacs-android-widget--client-filter (proc chunk)
-  "Accumulate HTTP request data on client PROC and dispatch when complete."
-  (let ((buf (concat (or (process-get proc :rx-buf) "") chunk)))
-    (process-put proc :rx-buf buf)
-    (when (> (string-bytes buf) 131072)
-      (emacs-android-widget--send-json
-       proc "413 Payload Too Large"
-       `((ok . :json-false) (error . "payload_too_large"))))
-    (when-let* ((sep (string-match "\r\n\r\n" buf)))
-      (let* ((header-part (substring buf 0 sep))
-             (body-part (substring buf (+ sep 4)))
-             (lines (split-string header-part "\r\n"))
-             (req-line (split-string (car lines) " "))
-             (method (nth 0 req-line))
-             (target (nth 1 req-line))
-             (headers
-              (delq nil
-                    (mapcar (lambda (h)
-                              (when (string-match "\\`\\([^:]+\\):[ \t]*\\(.*\\)\\'" h)
-                                (cons (downcase (match-string 1 h))
-                                      (string-trim (match-string 2 h)))))
-                            (cdr lines))))
-             (content-length (string-to-number
-                              (or (cdr (assoc "content-length" headers)) "0"))))
-        (when (>= (string-bytes body-part) content-length)
-          (let ((body (decode-coding-string
-                       (substring body-part 0 (min (length body-part) content-length))
-                       'utf-8)))
-            (process-put proc :rx-buf nil)
-            (emacs-android-widget--dispatch-http proc method target headers body)))))))
-
-(defun emacs-android-widget--start-server ()
-  "Start the loopback HTTP server if not already running."
-  (unless (and emacs-android-widget--server
-               (process-live-p emacs-android-widget--server))
-    (setq emacs-android-widget--server
-          (make-network-process
-           :name "emacs-android-widget-server"
-           :server t
-           :host emacs-android-widget-host
-           :service emacs-android-widget-port
-           :family 'ipv4
-           :coding 'binary
-           :noquery t
-           :filter #'emacs-android-widget--client-filter
-           :sentinel #'ignore))))
-
-(defun emacs-android-widget--stop-server ()
-  "Stop the loopback HTTP server, close event clients, and cancel timers."
-  (when (timerp emacs-android-widget--refresh-timer)
-    (cancel-timer emacs-android-widget--refresh-timer)
-    (setq emacs-android-widget--refresh-timer nil))
-  (when (timerp emacs-android-widget--idle-timer)
-    (cancel-timer emacs-android-widget--idle-timer)
-    (setq emacs-android-widget--idle-timer nil))
-  (setq emacs-android-widget--pending-refresh-names nil)
-  (dolist (p emacs-android-widget--event-clients)
-    (ignore-errors (delete-process p)))
-  (setq emacs-android-widget--event-clients nil)
-  (when (and emacs-android-widget--server
-             (process-live-p emacs-android-widget--server))
-    (delete-process emacs-android-widget--server))
-  (setq emacs-android-widget--server nil))
-
-;;;###autoload
-(define-minor-mode emacs-android-widget-mode
-  "Global minor mode serving live Emacs buffer views to the Android widget."
-  :global t
-  :lighter " EAW"
-  (if emacs-android-widget-mode
-      (progn
-        (emacs-android-widget--start-server)
-        (emacs-android-widget--record-buffer-state)
-        (setq emacs-android-widget--idle-timer
-              (run-with-idle-timer 1.5 t #'emacs-android-widget--on-idle))
-        (add-hook 'after-save-hook #'emacs-android-widget--on-after-save)
-        (add-hook 'kill-emacs-hook #'emacs-android-widget--on-kill-emacs)
-        (add-hook 'window-buffer-change-functions #'emacs-android-widget--on-buffer-change)
-        (add-function :after after-focus-change-function
-                      #'emacs-android-widget--on-focus-change))
-    (remove-hook 'after-save-hook #'emacs-android-widget--on-after-save)
-    (remove-hook 'kill-emacs-hook #'emacs-android-widget--on-kill-emacs)
-    (remove-hook 'window-buffer-change-functions #'emacs-android-widget--on-buffer-change)
-    (remove-function after-focus-change-function
-                     #'emacs-android-widget--on-focus-change)
-    (emacs-android-widget--stop-server)))
-
-(provide 'emacs-android-widget)
-;;; emacs-android-widget.el ends here
-(emacs-android-widget-mode 1)
+(use-package emacs-android-widget
+  :ensure nil
+  :load-path "lisp/emacs-android-widget"
+  :demand t
+  :config
+  (emacs-android-widget-mode 1))
