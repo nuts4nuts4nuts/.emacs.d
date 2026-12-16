@@ -859,9 +859,9 @@ and none of its outline path headings are in EXCLUDE."
 									"Today's agenda"
 									((agenda "" ((org-deadline-warning-days 7)))
 									 (todo "" ((org-agenda-files '("~/org/inbox.org"))
-											   (org-agenda-overriding-header "== Inbox tasks ==")))
-									 (todo "BLCK" ((org-agenda-overriding-header "== Blocked tasks ==")))
-									 (tags-todo "-CONSUME/PROG" ((org-agenda-overriding-header "== TASKS in progress ==")))))
+											   (org-agenda-overriding-header "== Inbox ==")))
+									 (todo "BLCK" ((org-agenda-overriding-header "== Blocked ==")))
+									 (todo "PROG" ((org-agenda-overriding-header "== In progress ==")))))
 								   ("p" . "15m drill pools")
 								   ("pp"
 									"For someone else (People)"
