@@ -17,8 +17,32 @@
 (if (display-graphic-p)
 	(menu-bar-mode 1)
   (menu-bar-mode -1))
+
 ;; tab-bar-history-mode replaces winner
 (tab-bar-history-mode 1)
+(defun dkj/tab-bar-global ()
+  (delq nil
+		(mapcar (lambda (elt)
+				  (let ((label (format-mode-line elt)))
+					(unless (string-empty-p label)
+					  (if (eq elt 'org-mode-line-string)
+						  `(global menu-item ,label org-clock-goto
+								   :help "Jump to currently clocked task")
+						`(global menu-item ,label ignore)))))
+				global-mode-string)))
+(setq tab-bar-format
+	  '(tab-bar-format-history
+		tab-bar-format-tabs
+		tab-bar-separator
+		tab-bar-fomat-add-tab
+		tab-bar-separator
+		dkj/tab-bar-global))
+;; hide global-mode-string from mode-line since `tab-bar-mode' only does so for
+;; `tab-bar-format-global'.
+(setq-default mode-line-misc-info
+			  (assq-delete-all 'global-mode-string
+							   (copy-sequence (default-value 'mode-line-misc-info))))
+(tab-bar-mode 1)
 
 ;; Show column number in the modeline
 (column-number-mode 1)
@@ -2711,6 +2735,97 @@ double quotes."
 
   (advice-add 'org-srs-item-card-hide
               :after #'my-org-srs-hide-mnemonic))
+
+;; Local audio playback for Org links (`[[audio:assets/audio/foo.mp3][▶ Play]]')
+;; and automatic playback/cleanup during `org-srs' reviews.
+(require 'cl-lib)
+
+(defvar dkj/org-audio--process nil
+  "Currently playing background audio process, if any.")
+
+(defun dkj/org-audio-stop (&rest _)
+  "Stop any currently playing Org audio clip."
+  (interactive)
+  (when (and dkj/org-audio--process (process-live-p dkj/org-audio--process))
+    (delete-process dkj/org-audio--process))
+  (setq dkj/org-audio--process nil))
+
+(defun dkj/org-audio--resolve-path (path)
+  "Resolve PATH relative to current buffer's directory or `org-directory'."
+  (let* ((clean (string-trim path))
+         (base (or (and buffer-file-name (file-name-directory buffer-file-name))
+                   (bound-and-true-p org-directory)
+                   default-directory)))
+    (expand-file-name clean base)))
+
+(defun dkj/org-audio--player-command (file)
+  "Return a command list to play FILE on the current platform."
+  (let ((play-audio (or (executable-find "play-audio")
+                        (let ((p "/data/data/com.termux/files/usr/bin/play-audio"))
+                          (and (file-executable-p p) p)))))
+    (cond
+     (play-audio (list play-audio file))
+     ((executable-find "afplay") (list "afplay" file))
+     ((executable-find "mpv")    (list "mpv" "--no-video" "--really-quiet" file))
+     ((executable-find "ffplay") (list "ffplay" "-nodisp" "-autoexit" "-loglevel" "quiet" file))
+     (t (user-error "No audio player found (install play-audio, afplay, mpv, or ffplay)")))))
+
+(defun dkj/org-audio-play (path &rest _)
+  "Play local audio file at PATH asynchronously."
+  (let ((file (dkj/org-audio--resolve-path path)))
+    (unless (file-readable-p file)
+      (user-error "Audio file not found: %s" file))
+    (dkj/org-audio-stop)
+    (setq dkj/org-audio--process
+          (apply #'start-process "dkj-org-audio" nil
+                 (dkj/org-audio--player-command file)))))
+
+(with-eval-after-load 'ol
+  (org-link-set-parameters "audio" :follow #'dkj/org-audio-play))
+
+(defun dkj/org-srs--first-audio-in-region (beg end)
+  "Return the first `[[audio:...]]' target between BEG and END, or nil."
+  (when (and beg end (< beg end))
+    (save-excursion
+      (goto-char beg)
+      (when (re-search-forward "\\[\\[audio:\\([^]]+\\)\\]" end t)
+        (match-string-no-properties 1)))))
+
+(defun dkj/org-srs--play-card-side (which &optional card-side)
+  "Play audio on WHICH (:question or :answer) for a card reviewing CARD-SIDE."
+  (when (fboundp 'org-srs-item-card-regions)
+    (cl-multiple-value-bind (front back) (org-srs-item-card-regions)
+      (let* ((q-reg (if (eq card-side 'front) back front))
+             (a-reg (if (eq card-side 'front) front back))
+             (reg   (if (eq which :question) q-reg a-reg))
+             (path  (and reg (dkj/org-srs--first-audio-in-region (car reg) (cdr reg)))))
+        (when path
+          (dkj/org-audio-play path))))))
+
+(defun dkj/org-srs-play-current-audio ()
+  "Replay the first `audio:' link in the currently narrowed `org-srs' card."
+  (interactive)
+  (let ((path (dkj/org-srs--first-audio-in-region (point-min) (point-max))))
+    (if path
+        (dkj/org-audio-play path)
+      (message "No audio link in current card"))))
+
+(defun dkj/org-srs--audio-before-confirm (type &optional side &rest _)
+  (when (eq type 'card)
+    (dkj/org-srs--play-card-side :question (or side 'back))))
+
+(defun dkj/org-srs--audio-after-confirm (type &optional side &rest _)
+  (when (eq type 'card)
+    (dkj/org-srs--play-card-side :answer (or side 'back))))
+
+(with-eval-after-load 'org-srs
+  (dkj/org-srs-bind-review-key "C-c C-a" #'dkj/org-srs-play-current-audio)
+  (dkj/org-srs-bind-review-key "C-c C-s" #'dkj/org-audio-stop)
+  (add-hook 'org-srs-item-before-review-hook  #'dkj/org-audio-stop)
+  (add-hook 'org-srs-item-before-confirm-hook #'dkj/org-srs--audio-before-confirm)
+  (add-hook 'org-srs-item-after-confirm-hook  #'dkj/org-srs--audio-after-confirm)
+  (add-hook 'org-srs-review-continue-hook     #'dkj/org-audio-stop)
+  (add-hook 'org-srs-review-finish-hook       #'dkj/org-audio-stop))
 
 (use-package keyfreq)
 (keyfreq-mode t)
