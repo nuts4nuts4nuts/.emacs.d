@@ -99,23 +99,80 @@ Set to nil for no limit."
   :type 'boolean
   :group 'emacs-android-widget)
 
-(defcustom emacs-android-widget-default-font-size 12.5
+(defcustom emacs-android-widget-default-font-size 14.5
   "Default font size in Android sp for mirrored buffers."
   :type 'number
   :group 'emacs-android-widget)
 
+(defcustom emacs-android-widget-font-lock-max-lines 500
+  "Maximum number of lines from the snapshot start to eagerly font-lock.
+Ensures off-screen and background buffers (such as Org files opened in the
+background) have syntax faces before serialization.  Set to 0 or nil to
+disable eager fontification."
+  :type '(choice (integer :tag "Max lines to fontify")
+                 (const :tag "Disabled" nil))
+  :group 'emacs-android-widget)
+
 (defcustom emacs-android-widget-default-preserve-colors 'auto
   "Default color preservation policy for buffer faces.
-- `auto': preserve foreground and background colors only when Emacs's
-  frame background polarity matches the Android widget theme (`light'
-  or `dark'); otherwise keep bold, italic, underline, and
-  strikethrough and use Material You colors for readability.
-- t: always send face foreground and background colors.
+- `auto': preserve exact Emacs foreground and background colors when Emacs's
+  frame background polarity matches the Android widget theme (`light' or
+  `dark'), and adapt colors (preserving hue with readable contrast) when
+  they differ.
+- t: always send exact Emacs face foreground and background colors.
 - nil: never send face colors (always use Material You colors, keeping
   bold, italic, underline, and strikethrough)."
-  :type '(choice (const :tag "Auto (match Android light/dark theme)" auto)
-                 (const :tag "Always preserve Emacs face colors" t)
+  :type '(choice (const :tag "Auto (exact when matching, adapted otherwise)" auto)
+                 (const :tag "Always preserve exact Emacs face colors" t)
                  (const :tag "Use Material You colors only" nil))
+  :group 'emacs-android-widget)
+
+(defcustom emacs-android-widget-face-fallbacks
+  '((org-todo                 . ("#C62828" . "#FF7B72"))
+    (org-done                 . ("#2E7D32" . "#7EE787"))
+    (org-headline-done        . ("#7A6F6F" . "#9E9595"))
+    (org-level-1              . ("#1565C0" . "#79C0FF"))
+    (org-level-2              . ("#6A1B9A" . "#D2A8FF"))
+    (org-level-3              . ("#00695C" . "#56D4C2"))
+    (org-level-4              . ("#AD5A00" . "#FFA657"))
+    (org-level-5              . ("#283593" . "#9FA8DA"))
+    (org-level-6              . ("#0277BD" . "#64B5F6"))
+    (org-level-7              . ("#558B2F" . "#AED581"))
+    (org-level-8              . ("#8E24AA" . "#CE93D8"))
+    (org-tag                  . ("#6D4C9E" . "#B8A1F5"))
+    (org-priority             . ("#B45309" . "#F2CC60"))
+    (org-date                 . ("#006B76" . "#76E3EA"))
+    (org-special-keyword      . ("#5E35B1" . "#C4A7FF"))
+    (org-scheduled            . ("#2E7D32" . "#7EE787"))
+    (org-scheduled-today      . ("#1B5E20" . "#8CE99A"))
+    (org-scheduled-previously . ("#C62828" . "#FF8A80"))
+    (org-upcoming-deadline    . ("#C62828" . "#FF8A80"))
+    (org-warning              . ("#C62828" . "#FF7B72"))
+    (org-checkbox             . ("#00695C" . "#56D4C2"))
+    (org-link                 . ("#1565C0" . "#79C0FF"))
+    (org-code                 . ("#4E5D6C" . "#A5B4C6"))
+    (org-verbatim             . ("#4E5D6C" . "#A5B4C6"))
+    (org-drawer               . ("#5C6BC0" . "#9FA8DA"))
+    (org-meta-line            . ("#616773" . "#9AA1B2"))
+    (org-block                . ("#4E5D6C" . "#A5B4C6"))
+    (org-hide                 . ("#C5C9D6" . "#424754"))
+    (font-lock-keyword-face       . ("#7B1FA2" . "#D2A8FF"))
+    (font-lock-function-name-face . ("#1565C0" . "#79C0FF"))
+    (font-lock-string-face        . ("#2E7D32" . "#A5D6FF"))
+    (font-lock-comment-face       . ("#616773" . "#8B949E"))
+    (font-lock-type-face          . ("#00695C" . "#FFA657"))
+    (font-lock-constant-face      . ("#AD5A00" . "#79C0FF"))
+    (font-lock-variable-name-face . ("#8D4E00" . "#FFA657"))
+    (font-lock-builtin-face       . ("#5E35B1" . "#D2A8FF"))
+    (font-lock-warning-face       . ("#C62828" . "#FF7B72")))
+  "Fallback `(LIGHT-HEX . DARK-HEX)' foreground colors for faces.
+Used only when a face itself has an `unspecified' foreground (for example,
+`org-tag' and `org-checkbox' in default Emacs, or Org/font-lock faces in a
+minimal or headless frame).  Explicit foreground colors from your Emacs
+theme always take precedence."
+  :type '(alist :key-type symbol
+                :value-type (cons (string :tag "Light theme hex")
+                                  (string :tag "Dark theme hex")))
   :group 'emacs-android-widget)
 
 (defcustom emacs-android-widget-broadcast-program nil
@@ -174,6 +231,9 @@ When nil, automatically tries `termux-am' on Android."
 
 (defvar emacs-android-widget--up-offsets (make-hash-table :test #'equal)
   "Hash table mapping widget names to manual upward line offsets.")
+
+(defvar emacs-android-widget--color-adapt-cache (make-hash-table :test #'equal)
+  "Memoization cache mapping (HEX THEME IS-BG) to adapted `#RRGGBB' hex.")
 
 ;;; Registry & Token Helpers
 
@@ -277,12 +337,146 @@ display it in the echo area."
 
 ;;; Face & Buffer Serialization
 
+(defun emacs-android-widget--hex-to-rgb (hex)
+  "Convert `#RRGGBB' HEX string to list of floats `(R G B)' in [0.0, 1.0]."
+  (when (and (stringp hex) (string-match-p "\\`#[0-9a-fA-F]\\{6\\}\\'" hex))
+    (list (/ (string-to-number (substring hex 1 3) 16) 255.0)
+          (/ (string-to-number (substring hex 3 5) 16) 255.0)
+          (/ (string-to-number (substring hex 5 7) 16) 255.0))))
+
+(defun emacs-android-widget--rgb-to-hex (r g b)
+  "Convert floats R, G, B in [0.0, 1.0] to uppercase `#RRGGBB'."
+  (format "#%02X%02X%02X"
+          (max 0 (min 255 (round (* r 255.0))))
+          (max 0 (min 255 (round (* g 255.0))))
+          (max 0 (min 255 (round (* b 255.0))))))
+
+(defun emacs-android-widget--srgb-linear (c)
+  "Linearize sRGB component C in [0.0, 1.0]."
+  (if (<= c 0.03928)
+      (/ c 12.92)
+    (expt (/ (+ c 0.055) 1.055) 2.4)))
+
+(defun emacs-android-widget--relative-luminance (r g b)
+  "Return WCAG 2.1 relative luminance for sRGB floats R, G, B."
+  (+ (* 0.2126 (emacs-android-widget--srgb-linear r))
+     (* 0.7152 (emacs-android-widget--srgb-linear g))
+     (* 0.0722 (emacs-android-widget--srgb-linear b))))
+
+(defun emacs-android-widget--contrast-ratio (l1 l2)
+  "Return WCAG contrast ratio between relative luminances L1 and L2."
+  (/ (+ (max l1 l2) 0.05)
+     (+ (min l1 l2) 0.05)))
+
+(defun emacs-android-widget--rgb-to-hsl (r g b)
+  "Convert sRGB floats R, G, B to `(H S L)' in [0.0, 1.0]."
+  (let* ((mx (max r g b))
+         (mn (min r g b))
+         (l (/ (+ mx mn) 2.0))
+         (d (- mx mn)))
+    (if (< d 1e-6)
+        (list 0.0 0.0 l)
+      (let* ((s (if (> l 0.5)
+                    (/ d (- 2.0 mx mn))
+                  (/ d (+ mx mn))))
+             (h (cond
+                 ((= mx r) (+ (/ (- g b) d) (if (< g b) 6.0 0.0)))
+                 ((= mx g) (+ (/ (- b r) d) 2.0))
+                 (t (+ (/ (- r g) d) 4.0)))))
+        (list (/ h 6.0) s l)))))
+
+(defun emacs-android-widget--hue-to-rgb (p q tt)
+  "Helper for HSL-to-RGB conversion using P, Q, and hue offset TT."
+  (let ((x (cond ((< tt 0.0) (+ tt 1.0))
+                 ((> tt 1.0) (- tt 1.0))
+                 (t tt))))
+    (cond
+     ((< x (/ 1.0 6.0)) (+ p (* (- q p) 6.0 x)))
+     ((< x 0.5) q)
+     ((< x (/ 2.0 3.0)) (+ p (* (- q p) (- (/ 2.0 3.0) x) 6.0)))
+     (t p))))
+
+(defun emacs-android-widget--hsl-to-rgb (h s l)
+  "Convert `(H S L)' in [0.0, 1.0] to `(R G B)' floats in [0.0, 1.0]."
+  (if (< s 1e-6)
+      (list l l l)
+    (let* ((q (if (< l 0.5)
+                  (* l (+ 1.0 s))
+                (- (+ l s) (* l s))))
+           (p (- (* 2.0 l) q)))
+      (list (emacs-android-widget--hue-to-rgb p q (+ h (/ 1.0 3.0)))
+            (emacs-android-widget--hue-to-rgb p q h)
+            (emacs-android-widget--hue-to-rgb p q (- h (/ 1.0 3.0)))))))
+
+(defun emacs-android-widget--adapt-color (hex android-theme &optional is-bg)
+  "Adapt `#RRGGBB' HEX for readability on ANDROID-THEME.
+ANDROID-THEME is `\"light\"' or `\"dark\"'.  Preserves hue and vibrancy while
+ensuring strong WCAG contrast on the target Material You widget surface.
+When IS-BG is non-nil, produces a subtle background tint for ANDROID-THEME."
+  (let ((rgb (emacs-android-widget--hex-to-rgb hex)))
+    (if (or (null rgb) (not (member android-theme '("light" "dark"))))
+        hex
+      (let* ((cache-key (list hex android-theme (and is-bg t)))
+             (cached (gethash cache-key emacs-android-widget--color-adapt-cache)))
+        (or cached
+            (let* ((hsl (apply #'emacs-android-widget--rgb-to-hsl rgb))
+                   (h (nth 0 hsl))
+                   (s (nth 1 hsl))
+                   (l (nth 2 hsl))
+                   (dark-p (equal android-theme "dark"))
+                   (out-rgb
+                    (if is-bg
+                        (let ((bg-l (if dark-p 0.22 0.88))
+                              (bg-s (min s 0.45)))
+                          (emacs-android-widget--hsl-to-rgb h bg-s bg-l))
+                      ;; Target surface luminance (~#1E2028 dark, ~#EEF0F8 light)
+                      (let* ((surf-lum (if dark-p 0.015 0.865))
+                             (min-cr 5.0)
+                             (adj-s (if (> s 0.05) (min s 0.90) s))
+                             (init-l (if dark-p
+                                         (max 0.64 (min 0.84 (max l (- 1.0 l))))
+                                       (max 0.22 (min 0.44 (min l (- 1.0 l))))))
+                             (cand (emacs-android-widget--hsl-to-rgb h adj-s init-l))
+                             (cr (emacs-android-widget--contrast-ratio
+                                  (apply #'emacs-android-widget--relative-luminance cand)
+                                  surf-lum)))
+                        (if (>= cr min-cr)
+                            cand
+                          ;; Binary-search lightness toward higher contrast while keeping hue
+                          (let ((lo (if dark-p init-l 0.10))
+                                (hi (if dark-p 0.95 init-l))
+                                (best cand))
+                            (dotimes (_ 8)
+                              (let* ((mid (/ (+ lo hi) 2.0))
+                                     (mid-rgb (emacs-android-widget--hsl-to-rgb h adj-s mid))
+                                     (mid-cr (emacs-android-widget--contrast-ratio
+                                              (apply #'emacs-android-widget--relative-luminance mid-rgb)
+                                              surf-lum)))
+                                (if (>= mid-cr min-cr)
+                                    (progn
+                                      (setq best mid-rgb)
+                                      (if dark-p (setq hi mid) (setq lo mid)))
+                                  (if dark-p (setq lo mid) (setq hi mid)))))
+                            best)))))
+                   (result (apply #'emacs-android-widget--rgb-to-hex out-rgb)))
+              (when (> (hash-table-count emacs-android-widget--color-adapt-cache) 512)
+                (clrhash emacs-android-widget--color-adapt-cache))
+              (puthash cache-key result emacs-android-widget--color-adapt-cache)
+              result))))))
+
 (defun emacs-android-widget--emacs-theme-polarity ()
   "Return \"dark\" or \"light\" based on the current Emacs frame."
-  (let ((mode (or (frame-parameter nil 'background-mode)
-                  (and (boundp 'frame-background-mode) frame-background-mode)
-                  'light)))
-    (if (eq mode 'dark) "dark" "light")))
+  (let* ((bg-hex (emacs-android-widget--color-to-hex
+                  (face-attribute 'default :background nil t)))
+         (rgb (and bg-hex (emacs-android-widget--hex-to-rgb bg-hex))))
+    (if rgb
+        (if (< (apply #'emacs-android-widget--relative-luminance rgb) 0.5)
+            "dark"
+          "light")
+      (let ((mode (or (frame-parameter nil 'background-mode)
+                      (and (boundp 'frame-background-mode) frame-background-mode)
+                      'light)))
+        (if (eq mode 'dark) "dark" "light")))))
 
 (defun emacs-android-widget--color-to-hex (color)
   "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if unspecified."
@@ -310,36 +504,71 @@ display it in the echo area."
                         (ash (nth 1 rgb) -8)
                         (ash (nth 2 rgb) -8))))))))
 
-(defun emacs-android-widget--merge-face-spec (spec acc)
-  "Resolve face SPEC into plist ACC (:fg :bg :bold :italic :underline :strike)."
+(defun emacs-android-widget--fallback-color (face target-theme)
+  "Return fallback `#RRGGBB' for FACE on TARGET-THEME, or nil if none."
+  (when-let* ((pair (cdr (assq face emacs-android-widget-face-fallbacks))))
+    (if (equal target-theme "dark") (cdr pair) (car pair))))
+
+(defun emacs-android-widget--merge-face-spec (spec acc &optional target-theme seen)
+  "Resolve face SPEC into plist ACC (:fg :bg :bold :italic :underline :strike).
+TARGET-THEME is `\"light\"' or `\"dark\"' for fallback lookup; SEEN guards
+against recursive entries in `face-remapping-alist'."
   (cond
    ((null spec) acc)
    ((symbolp spec)
-    (if (facep spec)
-        (let ((fg (face-attribute spec :foreground nil t))
-              (bg (face-attribute spec :background nil t))
-              (wt (face-attribute spec :weight nil t))
-              (sl (face-attribute spec :slant nil t))
-              (ul (face-attribute spec :underline nil t))
-              (st (face-attribute spec :strike-through nil t)))
-          (when (and (not (plist-get acc :fg)) (stringp fg))
-            (setq acc (plist-put acc :fg fg)))
-          (when (and (not (plist-get acc :bg)) (stringp bg))
-            (setq acc (plist-put acc :bg bg)))
-          (when (and (not (plist-get acc :bold))
-                     (memq wt '(bold extra-bold ultra-bold semi-bold)))
-            (setq acc (plist-put acc :bold t)))
-          (when (and (not (plist-get acc :italic))
-                     (memq sl '(italic oblique)))
-            (setq acc (plist-put acc :italic t)))
-          (when (and (not (plist-get acc :underline))
-                     ul (not (eq ul 'unspecified)))
-            (setq acc (plist-put acc :underline t)))
-          (when (and (not (plist-get acc :strike))
-                     st (not (eq st 'unspecified)))
-            (setq acc (plist-put acc :strike t)))
+    (if (memq spec seen)
+        acc
+      (let ((seen (cons spec seen)))
+        ;; Honor buffer-local `face-remapping-alist' first when present.
+        (when-let* ((remap (and (boundp 'face-remapping-alist)
+                                (cdr (assq spec face-remapping-alist)))))
+          (setq acc (emacs-android-widget--merge-face-spec
+                     remap acc target-theme seen)))
+        (cond
+         ;; `org-hide' intentionally matches Emacs's bg to hide leading stars;
+         ;; use a subtle muted color tuned for the Android widget surface.
+         ((eq spec 'org-hide)
+          (when (not (plist-get acc :fg))
+            (when-let* ((muted (emacs-android-widget--fallback-color 'org-hide target-theme)))
+              (setq acc (plist-put acc :fg muted))
+              (setq acc (plist-put acc :fg-fixed t))))
           acc)
-      acc))
+         ((facep spec)
+          (let ((fg (face-attribute spec :foreground nil t))
+                (bg (face-attribute spec :background nil t))
+                (wt (face-attribute spec :weight nil t))
+                (sl (face-attribute spec :slant nil t))
+                (ul (face-attribute spec :underline nil t))
+                (st (face-attribute spec :strike-through nil t)))
+            (if (and (not (plist-get acc :fg)) (stringp fg)
+                     (not (member fg '("unspecified" "unspecified-fg" "none"))))
+                (setq acc (plist-put acc :fg fg))
+              (when (not (plist-get acc :fg))
+                (when-let* ((fb (emacs-android-widget--fallback-color spec target-theme)))
+                  (setq acc (plist-put acc :fg fb))
+                  (setq acc (plist-put acc :fg-fixed t)))))
+            (when (and (not (plist-get acc :bg)) (stringp bg)
+                       (not (member bg '("unspecified" "unspecified-bg" "none"))))
+              (setq acc (plist-put acc :bg bg)))
+            (when (and (not (plist-get acc :bold))
+                       (memq wt '(bold extra-bold ultra-bold semi-bold)))
+              (setq acc (plist-put acc :bold t)))
+            (when (and (not (plist-get acc :italic))
+                       (memq sl '(italic oblique)))
+              (setq acc (plist-put acc :italic t)))
+            (when (and (not (plist-get acc :underline))
+                       ul (not (eq ul 'unspecified)))
+              (setq acc (plist-put acc :underline t)))
+            (when (and (not (plist-get acc :strike))
+                       st (not (eq st 'unspecified)))
+              (setq acc (plist-put acc :strike t)))
+            acc))
+         (t
+          (when (not (plist-get acc :fg))
+            (when-let* ((fb (emacs-android-widget--fallback-color spec target-theme)))
+              (setq acc (plist-put acc :fg fb))
+              (setq acc (plist-put acc :fg-fixed t))))
+          acc)))))
    ((and (consp spec) (keywordp (car spec)))
     ;; Inline attribute plist, e.g. (:foreground "red" :weight bold)
     (let ((fg (plist-get spec :foreground))
@@ -366,15 +595,17 @@ display it in the echo area."
                  st (not (eq st 'unspecified)))
         (setq acc (plist-put acc :strike t)))
       (when inh
-        (setq acc (emacs-android-widget--merge-face-spec inh acc)))
+        (setq acc (emacs-android-widget--merge-face-spec inh acc target-theme seen)))
       acc))
    ((and (consp spec) (eq (car spec) 'foreground-color) (stringp (cdr spec)))
     (if (plist-get acc :fg) acc (plist-put acc :fg (cdr spec))))
    ((and (consp spec) (eq (car spec) 'background-color) (stringp (cdr spec)))
     (if (plist-get acc :bg) acc (plist-put acc :bg (cdr spec))))
+   ((stringp spec)
+    (if (plist-get acc :fg) acc (plist-put acc :fg spec)))
    ((listp spec)
     (dolist (item spec)
-      (setq acc (emacs-android-widget--merge-face-spec item acc)))
+      (setq acc (emacs-android-widget--merge-face-spec item acc target-theme seen)))
     acc)
    (t acc)))
 
@@ -390,16 +621,19 @@ display it in the echo area."
     units))
 
 (defun emacs-android-widget--serialize-line
-    (line-str line-num include-colors default-fg default-bg)
+    (line-str line-num color-mode default-fg default-bg &optional target-theme)
   "Serialize LINE-STR at LINE-NUM into an alist suitable for JSON encoding.
-When INCLUDE-COLORS is non-nil, include resolved hex colors distinct from
-DEFAULT-FG and DEFAULT-BG."
+COLOR-MODE may be `exact' (or t), `adapt', or nil.  When non-nil, include
+resolved hex colors distinct from DEFAULT-FG and DEFAULT-BG; in `adapt' mode,
+colors are contrast-adapted for TARGET-THEME (`\"light\"' or `\"dark\"')."
   (let* ((truncated (if (> (length line-str) emacs-android-widget-max-line-length)
                         (substring line-str 0 emacs-android-widget-max-line-length)
                       line-str))
          (len (length truncated))
          (pos 0)
          (utf16-pos 0)
+         (theme (or target-theme "light"))
+         (adapt-p (eq color-mode 'adapt))
          (spans nil))
     (while (< pos len)
       (let* ((next (or (next-single-property-change pos 'face truncated) len))
@@ -407,16 +641,26 @@ DEFAULT-FG and DEFAULT-BG."
              (end (min next next-fl))
              (seg (substring truncated pos end))
              (seg-u16 (emacs-android-widget--utf16-len seg))
-             (face-val (or (get-text-property pos 'face truncated)
-                           (get-text-property pos 'font-lock-face truncated))))
+             (f1 (get-text-property pos 'face truncated))
+             (f2 (get-text-property pos 'font-lock-face truncated))
+             (face-val (cond ((and f1 f2) (list f1 f2))
+                             (f1 f1)
+                             (t f2))))
         (when face-val
-          (let* ((resolved (emacs-android-widget--merge-face-spec face-val nil))
-                 (fg (and include-colors
-                          (emacs-android-widget--color-to-hex (plist-get resolved :fg))))
-                 (bg (and include-colors
-                          (emacs-android-widget--color-to-hex (plist-get resolved :bg))))
-                 (fg (and fg (not (equal fg default-fg)) fg))
-                 (bg (and bg (not (equal bg default-bg)) bg))
+          (let* ((resolved (emacs-android-widget--merge-face-spec face-val nil theme))
+                 (fg-fixed (plist-get resolved :fg-fixed))
+                 (raw-fg (and color-mode
+                              (emacs-android-widget--color-to-hex (plist-get resolved :fg))))
+                 (raw-bg (and color-mode
+                              (emacs-android-widget--color-to-hex (plist-get resolved :bg))))
+                 (fg (and raw-fg (not (equal raw-fg default-fg))
+                          (if (and adapt-p (not fg-fixed))
+                              (emacs-android-widget--adapt-color raw-fg theme nil)
+                            raw-fg)))
+                 (bg (and raw-bg (not (equal raw-bg default-bg))
+                          (if adapt-p
+                              (emacs-android-widget--adapt-color raw-bg theme t)
+                            raw-bg)))
                  (bold (and (plist-get resolved :bold) t))
                  (italic (and (plist-get resolved :italic) t))
                  (underline (and (plist-get resolved :underline) t))
@@ -437,16 +681,22 @@ DEFAULT-FG and DEFAULT-BG."
       (text . ,(substring-no-properties truncated))
       (spans . ,(vconcat (nreverse spans))))))
 
-(defun emacs-android-widget--should-preserve-colors (policy android-theme)
-  "Return non-nil if face colors should be emitted for POLICY and ANDROID-THEME."
+(defun emacs-android-widget--color-mode (policy android-theme)
+  "Return color mode (`exact', `adapt', or nil) for POLICY and ANDROID-THEME."
   (cond
-   ((eq policy t) t)
+   ((eq policy t) 'exact)
    ((null policy) nil)
    ((eq policy 'auto)
     (if (member android-theme '("light" "dark"))
-        (equal android-theme (emacs-android-widget--emacs-theme-polarity))
-      t))
+        (if (equal android-theme (emacs-android-widget--emacs-theme-polarity))
+            'exact
+          'adapt)
+      'exact))
    (t nil)))
+
+(defun emacs-android-widget--should-preserve-colors (policy android-theme)
+  "Return non-nil if face colors should be emitted for POLICY and ANDROID-THEME."
+  (not (null (emacs-android-widget--color-mode policy android-theme))))
 
 (defun emacs-android-widget--resolve-spec (name)
   "Return widget spec plist for NAME, or synthesize a fallback buffer spec."
@@ -517,11 +767,29 @@ DEFAULT-FG and DEFAULT-BG."
       (let ((pos (if win (window-start win) (point))))
         (max (point-min) (min pos (point-max)))))))
 
+(defun emacs-android-widget--ensure-font-lock (start-pos max-lines)
+  "Eagerly fontify up to MAX-LINES from START-POS in the current buffer."
+  (when (and (or (bound-and-true-p font-lock-mode)
+                 (and (boundp 'font-lock-defaults) font-lock-defaults))
+             (fboundp 'font-lock-ensure)
+             emacs-android-widget-font-lock-max-lines
+             (> emacs-android-widget-font-lock-max-lines 0))
+    (save-excursion
+      (goto-char start-pos)
+      (let* ((limit-lines (if max-lines
+                              (min max-lines emacs-android-widget-font-lock-max-lines)
+                            emacs-android-widget-font-lock-max-lines))
+             (fl-end (progn
+                       (forward-line limit-lines)
+                       (min (point) (+ start-pos 65536) (point-max)))))
+        (when (> fl-end start-pos)
+          (ignore-errors (font-lock-ensure start-pos fl-end)))))))
+
 (defun emacs-android-widget--serialize-buffer-content
-    (source max-lines include-colors &optional sync-position up-offset)
+    (source max-lines color-mode &optional sync-position up-offset target-theme)
   "Extract up to MAX-LINES serialized lines from buffer or string SOURCE.
-When INCLUDE-COLORS is non-nil, preserve face colors in serialized spans.
-Return a plist `(:lines VEC :start-line N :has-above BOOL)'.
+COLOR-MODE is `exact', `adapt', or nil; TARGET-THEME is `\"light\"' or
+`\"dark\"'.  Return a plist `(:lines VEC :start-line N :has-above BOOL)'.
 When SYNC-POSITION is non-nil and SOURCE is a buffer, start at Emacs's
 visible `window-start' minus UP-OFFSET lines so the widget jumps there
 instantly with zero scroll animation."
@@ -529,6 +797,7 @@ instantly with zero scroll animation."
                      (face-attribute 'default :foreground nil t)))
         (default-bg (emacs-android-widget--color-to-hex
                      (face-attribute 'default :background nil t)))
+        (theme (or target-theme (emacs-android-widget--emacs-theme-polarity)))
         (lines nil)
         (start-line 1)
         (has-above nil))
@@ -553,6 +822,7 @@ instantly with zero scroll animation."
                           has-above (> target-start-line min-line))
                     (forward-line (- target-start-line top-line))
                     (setq start-pos (line-beginning-position))))
+                (emacs-android-widget--ensure-font-lock start-pos max-lines)
                 (goto-char start-pos)
                 (let ((line-num (line-number-at-pos (point) t))
                       (count 0)
@@ -562,7 +832,7 @@ instantly with zero scroll animation."
                            (eol (line-end-position))
                            (raw (buffer-substring bol eol)))
                       (push (emacs-android-widget--serialize-line
-                             raw line-num include-colors default-fg default-bg)
+                             raw line-num color-mode default-fg default-bg theme)
                             lines))
                     (setq count (1+ count)
                           line-num (1+ line-num))
@@ -574,7 +844,7 @@ instantly with zero scroll animation."
             (line-num 1))
         (while (and raw-lines (or (null max-lines) (<= line-num max-lines)))
           (push (emacs-android-widget--serialize-line
-                 (car raw-lines) line-num include-colors default-fg default-bg)
+                 (car raw-lines) line-num color-mode default-fg default-bg theme)
                 lines)
           (setq raw-lines (cdr raw-lines)
                 line-num (1+ line-num))))))
@@ -610,9 +880,12 @@ instantly with zero scroll animation."
              (line-numbers (if (plist-get spec :line-numbers) t :json-false))
              (max-lines (or (plist-get spec :max-lines)
                             emacs-android-widget-max-lines))
-             (include-colors (emacs-android-widget--should-preserve-colors
-                              (plist-get spec :preserve-colors)
-                              android-theme))
+             (color-mode (emacs-android-widget--color-mode
+                          (plist-get spec :preserve-colors)
+                          android-theme))
+             (target-theme (if (member android-theme '("light" "dark"))
+                               android-theme
+                             (emacs-android-widget--emacs-theme-polarity)))
              (tap-mode (if (eq (plist-get spec :tap-mode) 'inline) "inline" "open"))
              (sync-pos (if (plist-member spec :sync-position)
                            (plist-get spec :sync-position)
@@ -621,7 +894,7 @@ instantly with zero scroll animation."
              (serialized
               (if source
                   (emacs-android-widget--serialize-buffer-content
-                   source max-lines include-colors sync-pos up-offset)
+                   source max-lines color-mode sync-pos up-offset target-theme)
                 (list :lines (vector `((line . 1)
                                        (text . ,(format "Buffer \"%s\" is not open." name))
                                        (spans . [])))
