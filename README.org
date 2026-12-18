@@ -872,6 +872,11 @@ and none of its outline path headings are in EXCLUDE."
 				 (not (seq-some (lambda (h) (member h exclude)) path)))
 	  (or (outline-next-heading) (point-max)))))
 
+(defun dkj/agenda-skip-unless-under (heading)
+  "Skip agenda entry unless HEADING appears in its outline path."
+  (unless (member heading (org-get-outline-path))
+	(or (outline-next-heading) (point-max))))
+
 ;; Allow [[agenda:KEY][label]] links to open custom agenda views without confirmation
 (with-eval-after-load "ol"
   (org-link-set-parameters
@@ -886,7 +891,25 @@ and none of its outline path headings are in EXCLUDE."
 											   (org-agenda-overriding-header "== Inbox ==")))
 									 (todo "BLCK" ((org-agenda-overriding-header "== Blocked ==")))
 									 (todo "PROG" ((org-agenda-overriding-header "== In progress ==")))))
-								   ("p" . "15m drill pools")
+								   ("p" . "Pools")
+								   ("pf"
+									"Fiction books"
+									((todo "TODO|PROG"
+										   ((org-agenda-files '("~/org/consume.org"))
+											(org-agenda-overriding-header "== Fiction ==")
+											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-prefix-format "  %?|e ")
+											(org-agenda-skip-function
+											 '(dkj/agenda-skip-unless-under "Fiction"))))))
+								   ("pn"
+									"Non-fiction books"
+									((todo "TODO|PROG"
+										   ((org-agenda-files '("~/org/consume.org"))
+											(org-agenda-overriding-header "== Non-fiction ==")
+											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-prefix-format "  %?|e ")
+											(org-agenda-skip-function
+											 '(dkj/agenda-skip-unless-under "Non-fiction"))))))
 								   ("pp"
 									"For someone else (People)"
 									((todo "TODO|PROG"
