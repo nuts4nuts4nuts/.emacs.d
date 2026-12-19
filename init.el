@@ -749,6 +749,11 @@ and none of its outline path headings are in EXCLUDE."
 				 (not (seq-some (lambda (h) (member h exclude)) path)))
 	  (or (outline-next-heading) (point-max)))))
 
+(defun dkj/agenda-skip-unless-under (heading)
+  "Skip agenda entry unless HEADING appears in its outline path."
+  (unless (member heading (org-get-outline-path))
+	(or (outline-next-heading) (point-max))))
+
 ;; Allow [[agenda:KEY][label]] links to open custom agenda views without confirmation
 (with-eval-after-load "ol"
   (org-link-set-parameters
@@ -763,7 +768,25 @@ and none of its outline path headings are in EXCLUDE."
 											   (org-agenda-overriding-header "== Inbox ==")))
 									 (todo "BLCK" ((org-agenda-overriding-header "== Blocked ==")))
 									 (todo "PROG" ((org-agenda-overriding-header "== In progress ==")))))
-								   ("p" . "15m drill pools")
+								   ("p" . "Pools")
+								   ("pf"
+									"Fiction books"
+									((todo "TODO|PROG"
+										   ((org-agenda-files '("~/org/consume.org"))
+											(org-agenda-overriding-header "== Fiction ==")
+											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-prefix-format "  %?|e ")
+											(org-agenda-skip-function
+											 '(dkj/agenda-skip-unless-under "Fiction"))))))
+								   ("pn"
+									"Non-fiction books"
+									((todo "TODO|PROG"
+										   ((org-agenda-files '("~/org/consume.org"))
+											(org-agenda-overriding-header "== Non-fiction ==")
+											(org-agenda-todo-ignore-scheduled 'all)
+											(org-agenda-prefix-format "  %?|e ")
+											(org-agenda-skip-function
+											 '(dkj/agenda-skip-unless-under "Non-fiction"))))))
 								   ("pp"
 									"For someone else (People)"
 									((todo "TODO|PROG"
@@ -870,6 +893,64 @@ When DROP is non-nil, drop that many leading outline headers first."
         (if (require 'alert nil t)
             (alert msg :title "Org Clock" :severity 'high)
           (message "%s" msg))))
+
+(defun dkj/books-finished-in-year (&optional year)
+  "Show all books marked DONE in YEAR from ~/org/consume.org, sorted by finish date."
+  (interactive
+   (list (string-to-number
+          (read-string "Year: " (format-time-string "%Y")))))
+  (let* ((year (or year (string-to-number (format-time-string "%Y"))))
+         (year-re (format "\\[%04d-\\([0-9][0-9]-[0-9][0-9]\\)" year))
+         (file (expand-file-name "~/org/consume.org"))
+         (results '()))
+    (with-current-buffer (find-file-noselect file)
+      (org-with-wide-buffer
+       (goto-char (point-min))
+       (when (re-search-forward "^\\* Books$" nil t)
+         (save-restriction
+           (org-narrow-to-subtree)
+           (org-map-entries
+            (lambda ()
+              (when (and (string= (org-get-todo-state) "DONE")
+                         (not (save-excursion
+                                (let (has-todo-ancestor)
+                                  (while (and (not has-todo-ancestor)
+                                              (org-up-heading-safe))
+                                    (when (org-get-todo-state)
+                                      (setq has-todo-ancestor t)))
+                                  has-todo-ancestor))))
+                (let* ((entry-end (save-excursion
+                                    (or (outline-next-heading) (point-max))))
+                       (date
+                        (save-excursion
+                          (when (re-search-forward
+                                 (concat "\\(?:CLOSED:\\|- State \"DONE\"[^\n]*\\) *" year-re)
+                                 entry-end t)
+                            (format "%04d-%s" year (match-string 1))))))
+                  (when date
+                    (let* ((path (org-get-outline-path))
+                           (section (or (nth 1 path) "Books"))
+                           (title (org-get-heading t t t t))
+                           (id (org-entry-get nil "ID"))
+                           (line (line-number-at-pos nil t)))
+                      (push (list date section title id line) results))))))
+            nil 'tree)))))
+    (setq results (sort results (lambda (a b) (string< (car a) (car b)))))
+    (let ((buf (get-buffer-create (format "*Books Finished (%d)*" year))))
+      (with-current-buffer buf
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (org-mode)
+          (insert (format "#+title: Books Finished in %d (%d total)\n\n" year (length results)))
+          (dolist (item results)
+            (pcase-let ((`(,date ,section ,title ,id ,line) item))
+              (let ((link (if id
+                              (format "id:%s" id)
+                            (format "file:%s::%d" file line))))
+                (insert (format "- %s [%s] [[%s][%s]]\n" date section link title)))))
+          (goto-char (point-min)))
+        (view-mode 1))
+      (pop-to-buffer buf))))
 
 (setq org-todo-keywords
 	  '((sequence "TODO(t)" "PROG(p)" "BLCK(b)" "|" "DONE(d!)" "CNCL(c!)"))
