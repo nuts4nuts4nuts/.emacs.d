@@ -99,7 +99,7 @@ Set to nil for no limit."
   :type 'integer
   :group 'emacs-android-widget)
 
-(defcustom emacs-android-widget-context-lines-above 15
+(defcustom emacs-android-widget-context-lines-above 10
   "Default number of lines to include above Emacs's `window-start'.
 Applies when `:sync-position' is non-nil.  Set to 0 to start at the exact
 `window-start' line.  Individual widgets can override this with
@@ -655,15 +655,80 @@ against recursive entries in `face-remapping-alist'."
         (setq i (1+ i))))
     units))
 
+(defconst emacs-android-widget--org-link-bracket-re
+  "\\[\\[\\(\\(?:[^][\\]\\|\\\\\\(?:\\\\\\\\\\)*[][]\\|\\\\+[^][]\\)+\\)]\\(?:\\[\\([^z-a]+?\\)]\\)?]"
+  "Regexp matching Org bracket links `[[target]]' or `[[target][description]]'.")
+
+(defun emacs-android-widget--invisible-org-link-p (inv)
+  "Return non-nil if invisible property INV hides Org link syntax."
+  (or (eq inv 'org-link)
+      (and (listp inv) (memq 'org-link inv))))
+
+(defun emacs-android-widget--render-org-links (str &optional fold-raw-links)
+  "Collapse Org bracket links in STR to their visible descriptions.
+Always strips characters marked with the `org-link' invisible property
+\(preserving the description's faces, including `org-link').  When
+FOLD-RAW-LINKS is non-nil, also collapses any remaining raw Org bracket
+links `[[target][desc]]' or `[[target]]' and applies the `org-link' face."
+  (let* ((len (length str))
+         (pos 0)
+         (parts nil)
+         (stripped nil))
+    (while (< pos len)
+      (let ((next (or (next-single-property-change pos 'invisible str) len))
+            (inv (get-text-property pos 'invisible str)))
+        (if (emacs-android-widget--invisible-org-link-p inv)
+            (setq stripped t)
+          (push (substring str pos next) parts))
+        (setq pos next)))
+    (let ((out (if stripped
+                   (apply #'concat (nreverse parts))
+                 str)))
+      (if (and fold-raw-links (string-search "[[" out))
+          (let ((start 0)
+                (chunks nil)
+                (matched nil))
+            (while (string-match emacs-android-widget--org-link-bracket-re out start)
+              (setq matched t)
+              (let* ((m-beg (match-beginning 0))
+                     (m-end (match-end 0))
+                     (desc-beg (match-beginning 2))
+                     (desc-end (match-end 2))
+                     (target-beg (match-beginning 1))
+                     (target-end (match-end 1))
+                     (vis (if desc-beg
+                              (substring out desc-beg desc-end)
+                            (substring out target-beg target-end)))
+                     (existing-face (and (> (length vis) 0)
+                                         (get-text-property 0 'face vis))))
+                (when (> m-beg start)
+                  (push (substring out start m-beg) chunks))
+                (unless (or (eq existing-face 'org-link)
+                            (and (listp existing-face) (memq 'org-link existing-face)))
+                  (setq vis (copy-sequence vis))
+                  (add-face-text-property 0 (length vis) 'org-link nil vis))
+                (push vis chunks)
+                (setq start m-end)))
+            (if matched
+                (progn
+                  (when (< start (length out))
+                    (push (substring out start) chunks))
+                  (apply #'concat (nreverse chunks)))
+              out))
+        out))))
+
 (defun emacs-android-widget--serialize-line
-    (line-str line-num color-mode default-fg default-bg &optional target-theme)
+    (line-str line-num color-mode default-fg default-bg &optional target-theme fold-org-links)
   "Serialize LINE-STR at LINE-NUM into an alist suitable for JSON encoding.
 COLOR-MODE may be `exact' (or t), `adapt', or nil.  When non-nil, include
 resolved hex colors distinct from DEFAULT-FG and DEFAULT-BG; in `adapt' mode,
-colors are contrast-adapted for TARGET-THEME (`\"light\"' or `\"dark\"')."
-  (let* ((truncated (if (> (length line-str) emacs-android-widget-max-line-length)
-                        (substring line-str 0 emacs-android-widget-max-line-length)
-                      line-str))
+colors are contrast-adapted for TARGET-THEME (`\"light\"' or `\"dark\"').
+When FOLD-ORG-LINKS is non-nil, unfontified Org bracket links are also
+collapsed to their description with `org-link' highlighting."
+  (let* ((rendered (emacs-android-widget--render-org-links line-str fold-org-links))
+         (truncated (if (> (length rendered) emacs-android-widget-max-line-length)
+                        (substring rendered 0 emacs-android-widget-max-line-length)
+                      rendered))
          (len (length truncated))
          (pos 0)
          (utf16-pos 0)
@@ -860,6 +925,7 @@ instantly with zero scroll animation."
                 (emacs-android-widget--ensure-font-lock start-pos max-lines)
                 (goto-char start-pos)
                 (let ((line-num (line-number-at-pos (point) t))
+                      (org-buf-p (derived-mode-p 'org-mode 'org-agenda-mode))
                       (count 0)
                       (done nil))
                   (while (and (not done) (or (null max-lines) (< count max-lines)))
@@ -867,7 +933,7 @@ instantly with zero scroll animation."
                            (eol (line-end-position))
                            (raw (buffer-substring bol eol)))
                       (push (emacs-android-widget--serialize-line
-                             raw line-num color-mode default-fg default-bg theme)
+                             raw line-num color-mode default-fg default-bg theme org-buf-p)
                             lines))
                     (setq count (1+ count)
                           line-num (1+ line-num))
