@@ -49,6 +49,16 @@
 (require 'subr-x)
 (require 'url-util)
 
+(defvar org-clock-heading)
+(defvar org-clock-current-task)
+(defvar org-clock-start-time)
+(defvar org-clock-total-time)
+(defvar org-clock-effort)
+(defvar org-clock-task-overrun)
+(declare-function org-clocking-p "org-clock" ())
+(declare-function org-clock-get-clock-string "org-clock" ())
+(declare-function org-clock-goto "org-clock" (&optional select))
+
 (defgroup emacs-android-widget nil
   "Mirror live Emacs buffers to an Android home-screen widget."
   :group 'convenience
@@ -86,6 +96,14 @@ Set to nil for no limit."
 
 (defcustom emacs-android-widget-page-up-lines 30
   "Number of lines to step upward when tapping the widget's up button."
+  :type 'integer
+  :group 'emacs-android-widget)
+
+(defcustom emacs-android-widget-context-lines-above 15
+  "Default number of lines to include above Emacs's `window-start'.
+Applies when `:sync-position' is non-nil.  Set to 0 to start at the exact
+`window-start' line.  Individual widgets can override this with
+`:context-lines-above' in `emacs-android-widget-define'."
   :type 'integer
   :group 'emacs-android-widget)
 
@@ -203,6 +221,14 @@ When nil, automatically tries `termux-am' on Android."
   :type 'boolean
   :group 'emacs-android-widget)
 
+(defcustom emacs-android-widget-show-org-clock t
+  "When non-nil, include active `org-clock' info in widget snapshots.
+When an Org clock is running, the Android widget renders the clocked task
+and live elapsed timer in its header.  Individual widgets can override this
+with `:show-clock' in `emacs-android-widget-define'."
+  :type 'boolean
+  :group 'emacs-android-widget)
+
 (defvar emacs-android-widget-mode)
 
 (defvar emacs-android-widget--registry (make-hash-table :test #'equal)
@@ -250,6 +276,8 @@ When nil, automatically tries `termux-am' on Android."
           (max-lines emacs-android-widget-max-lines)
           (preserve-colors emacs-android-widget-default-preserve-colors)
           (sync-position t)
+          (context-lines-above 'inherit)
+          (show-clock 'inherit)
           (tap-mode 'open)
           on-tap
           on-open
@@ -277,6 +305,11 @@ Display options:
   `emacs-android-widget-default-preserve-colors').
 - SYNC-POSITION: non-nil (default) to start the snapshot at Emacs's
   visible `window-start'.
+- CONTEXT-LINES-ABOVE: non-negative integer of lines to show above Emacs's
+  `window-start' when SYNC-POSITION is non-nil, or `inherit' (default) to
+  follow `emacs-android-widget-context-lines-above'.
+- SHOW-CLOCK: t, nil, or `inherit' (default) to follow
+  `emacs-android-widget-show-org-clock'.
 
 Interaction options:
 - TAP-MODE: `open' (default, taps may launch Emacs via trampoline activity)
@@ -301,6 +334,8 @@ Interaction options:
                    :max-lines max-lines
                    :preserve-colors preserve-colors
                    :sync-position sync-position
+                   :context-lines-above context-lines-above
+                   :show-clock show-clock
                    :tap-mode tap-mode
                    :on-tap on-tap
                    :on-open on-open
@@ -852,6 +887,49 @@ instantly with zero scroll animation."
           :start-line start-line
           :has-above has-above)))
 
+(defun emacs-android-widget--org-clock-info ()
+  "Return an alist describing the active `org-clock', or nil if not clocking."
+  (when (and (fboundp 'org-clocking-p)
+             (ignore-errors (org-clocking-p)))
+    (let* ((raw-task (cond
+                      ((and (boundp 'org-clock-heading)
+                            (stringp org-clock-heading)
+                            (not (string-empty-p (string-trim org-clock-heading))))
+                       org-clock-heading)
+                      ((and (boundp 'org-clock-current-task)
+                            (stringp org-clock-current-task)
+                            (not (string-empty-p (string-trim org-clock-current-task))))
+                       org-clock-current-task)
+                      (t "Clocked in")))
+           (task (string-trim (substring-no-properties raw-task)))
+           (total-mins (or (and (boundp 'org-clock-total-time)
+                                (numberp org-clock-total-time)
+                                org-clock-total-time)
+                           0))
+           (current-secs (if (and (boundp 'org-clock-start-time) org-clock-start-time)
+                             (max 0 (floor (float-time (time-since org-clock-start-time))))
+                           0))
+           (elapsed-secs (+ (round (* total-mins 60)) current-secs))
+           (effort (and (boundp 'org-clock-effort)
+                        (stringp org-clock-effort)
+                        (not (string-empty-p (string-trim org-clock-effort)))
+                        (string-trim (substring-no-properties org-clock-effort))))
+           (overrun (and (boundp 'org-clock-task-overrun)
+                         org-clock-task-overrun
+                         t))
+           (clock-str (when (fboundp 'org-clock-get-clock-string)
+                        (let ((s (ignore-errors (org-clock-get-clock-string))))
+                          (when (stringp s)
+                            (string-trim (substring-no-properties s))))))
+           (captured-at-ms (floor (* (float-time) 1000.0))))
+      `((running . t)
+        (task . ,task)
+        (elapsedSeconds . ,elapsed-secs)
+        (capturedAtMs . ,captured-at-ms)
+        ,@(when effort `((effort . ,effort)))
+        ,@(when overrun `((overrun . t)))
+        ,@(when clock-str `((text . ,clock-str)))))))
+
 (defun emacs-android-widget-snapshot (name &optional android-theme)
   "Build the snapshot alist for widget NAME and optional ANDROID-THEME."
   (let ((spec (emacs-android-widget--resolve-spec name)))
@@ -890,7 +968,24 @@ instantly with zero scroll animation."
              (sync-pos (if (plist-member spec :sync-position)
                            (plist-get spec :sync-position)
                          t))
-             (up-offset (or (gethash name emacs-android-widget--up-offsets) 0))
+             (show-clock-opt (if (plist-member spec :show-clock)
+                                 (let ((v (plist-get spec :show-clock)))
+                                   (if (eq v 'inherit)
+                                       emacs-android-widget-show-org-clock
+                                     v))
+                               emacs-android-widget-show-org-clock))
+             (org-clock (when show-clock-opt
+                          (emacs-android-widget--org-clock-info)))
+             (base-context-above
+              (max 0 (or (if (plist-member spec :context-lines-above)
+                             (let ((v (plist-get spec :context-lines-above)))
+                               (if (eq v 'inherit)
+                                   emacs-android-widget-context-lines-above
+                                 v))
+                           emacs-android-widget-context-lines-above)
+                         0)))
+             (up-offset (+ base-context-above
+                           (or (gethash name emacs-android-widget--up-offsets) 0)))
              (serialized
               (if source
                   (emacs-android-widget--serialize-buffer-content
@@ -926,6 +1021,7 @@ instantly with zero scroll animation."
           (lineNumbers . ,line-numbers)
           (startLine . ,start-line)
           (tapMode . ,tap-mode)
+          ,@(when org-clock `((orgClock . ,org-clock)))
           (actions . ,actions-vec)
           (lines . ,lines))))))
 
@@ -951,7 +1047,14 @@ instantly with zero scroll animation."
          (theme (alist-get 'theme payload))
          (spec (emacs-android-widget--resolve-spec name))
          (open-emacs nil))
-    (when spec
+    (cond
+     ((equal action "__org_clock_goto__")
+      (when (and (fboundp 'org-clocking-p)
+                 (ignore-errors (org-clocking-p))
+                 (fboundp 'org-clock-goto))
+        (ignore-errors (org-clock-goto)))
+      (setq open-emacs t))
+     (spec
       (cond
        ((equal action "__scroll_up__")
         (let ((cur (or (gethash name emacs-android-widget--up-offsets) 0)))
@@ -1006,7 +1109,7 @@ instantly with zero scroll animation."
                           (plist-get res :open-emacs)
                         (and res t))))
             (emacs-android-widget--default-open-buffer spec line)
-            (setq open-emacs t))))))
+            (setq open-emacs t)))))))
     `((ok . t)
       (openEmacs . ,(if open-emacs t :json-false))
       (snapshot . ,(emacs-android-widget-snapshot name theme)))))
@@ -1141,6 +1244,12 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
   (when (and emacs-android-widget-mode
              emacs-android-widget-auto-refresh-hooks)
     (emacs-android-widget-refresh "default")))
+
+(defun emacs-android-widget--on-clock-change ()
+  "Push a debounced refresh for all widgets when the active `org-clock' changes."
+  (when (and emacs-android-widget-mode
+             emacs-android-widget-auto-refresh-hooks)
+    (emacs-android-widget-refresh nil)))
 
 (defun emacs-android-widget--on-kill-emacs ()
   "Push a final widget refresh and briefly serve the fetch before Emacs exits."
@@ -1362,12 +1471,18 @@ UTF-8 request body string."
         (add-hook 'kill-emacs-hook #'emacs-android-widget--on-kill-emacs)
         (add-hook 'window-buffer-change-functions
                   #'emacs-android-widget--on-buffer-change)
+        (add-hook 'org-clock-in-hook #'emacs-android-widget--on-clock-change)
+        (add-hook 'org-clock-out-hook #'emacs-android-widget--on-clock-change)
+        (add-hook 'org-clock-cancel-hook #'emacs-android-widget--on-clock-change)
         (add-function :after after-focus-change-function
                       #'emacs-android-widget--on-focus-change))
     (remove-hook 'after-save-hook #'emacs-android-widget--on-after-save)
     (remove-hook 'kill-emacs-hook #'emacs-android-widget--on-kill-emacs)
     (remove-hook 'window-buffer-change-functions
                  #'emacs-android-widget--on-buffer-change)
+    (remove-hook 'org-clock-in-hook #'emacs-android-widget--on-clock-change)
+    (remove-hook 'org-clock-out-hook #'emacs-android-widget--on-clock-change)
+    (remove-hook 'org-clock-cancel-hook #'emacs-android-widget--on-clock-change)
     (remove-function after-focus-change-function
                      #'emacs-android-widget--on-focus-change)
     (emacs-android-widget--stop-server)))
