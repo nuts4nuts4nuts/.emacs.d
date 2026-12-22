@@ -427,6 +427,13 @@ ITEMS is a list of item definitions, where each definition is:
 (global-set-key (kbd "C-x C-0") #'delete-window)
 (global-set-key (kbd "C-x C-o") #'other-window)
 
+;; Easier buffer/bookmark commands in God mode (swapped so originals stay accessible)
+(global-set-key (kbd "C-x C-b") #'switch-to-buffer)
+(global-set-key (kbd "C-x b") #'list-buffers)
+(global-set-key (kbd "C-x C-k") #'kill-buffer)
+(global-set-key (kbd "C-x k") 'kmacro-keymap)
+(global-set-key (kbd "C-x C-r") #'bookmark-jump)
+
 ;; Use dwim versions of upcase and downcase instead of char/word/region-specific verions
 (global-set-key (kbd "M-u") #'upcase-dwim)
 (global-set-key (kbd "M-l") #'downcase-dwim)
@@ -535,7 +542,10 @@ ITEMS is a list of item definitions, where each definition is:
 ;; Make inserting new list items a little cleaner
 (with-eval-after-load "org"
   (define-key org-mode-map (kbd "M-<return>") #'org-insert-item)
-  (define-key org-mode-map (kbd "C-<return>") #'org-insert-heading))
+  (define-key org-mode-map (kbd "C-<return>") #'org-insert-heading)
+  ;; Swap with org-toggle-checkbox so indirect buffer is easier in God mode
+  (define-key org-mode-map (kbd "C-c C-x C-b") #'org-tree-to-indirect-buffer)
+  (define-key org-mode-map (kbd "C-c C-x b") #'org-toggle-checkbox))
 
 ;; Create a link to an org header interactively
 ;; using the same backend as refile
@@ -1736,6 +1746,8 @@ Works with both Android touchscreens (`touchscreen-begin') and mouse clicks."
         pdf-view-use-scaling (not (eq system-type 'android)))
   (define-key pdf-view-mode-map (kbd "<volume-down>") #'dkj/pdf-scroll-up)
   (define-key pdf-view-mode-map (kbd "<volume-up>") #'dkj/pdf-scroll-down)
+  (define-key pdf-view-mode-map (kbd "C-v") #'dkj/pdf-scroll-up)
+  (define-key pdf-view-mode-map (kbd "M-v") #'dkj/pdf-scroll-down)
   (define-key pdf-view-mode-map (kbd "h") #'dkj/pdf-quick-highlight)
   (define-key pdf-view-mode-map (kbd "H") #'dkj/pdf-delete-highlight)
   (define-key pdf-view-mode-map (kbd "r") #'dkj/pdf-toggle-rectangle-mode)
@@ -2305,6 +2317,8 @@ When multiple matches exist, pick the one closest to APPROX-POS."
   (setq org-noter-highlight-selected-text t
         org-noter-max-short-selected-text-length 0
         org-noter-swap-window t)
+  ;; God-mode-safe binding for titled note insertion (works alongside `i')
+  (define-key org-noter-doc-mode-map (kbd "C-c C-n") #'org-noter-insert-note)
   (with-eval-after-load 'org-noter-pdf
     (advice-add 'org-noter-pdf--highlight-location :override
                 #'dkj/org-noter-pdf-highlight-location)
@@ -3395,6 +3409,8 @@ Automatically uses rectangle mode on image-only pages (like comics) or when
   :ensure nil
   :load-path "lisp/emacs-android-widget"
   :demand t
+  :custom
+  ((emacs-android-widget-context-lines-above 5))
   :config
   (emacs-android-widget-mode 1))
 
