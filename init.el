@@ -691,7 +691,9 @@ ITEMS is a list of item definitions, where each definition is:
       (dkj/async-shell-command
 	   (format "git add -A && git diff-index --quiet HEAD || git commit -m \"%s\" && git pull && git push" message)
 	   "*dkj/org-sync*"))))
-(add-function :after after-focus-change-function #'dkj/org-sync)
+;; Disabled in favor of Syncthing; still save org buffers on focus change
+;; (add-function :after after-focus-change-function #'dkj/org-sync)
+(add-function :after after-focus-change-function #'org-save-all-org-buffers)
 
 (require 'org-agenda)
 
@@ -719,7 +721,8 @@ ITEMS is a list of item definitions, where each definition is:
 (defun dkj/open-agenda-main-view (prefix)
   "Open the main view of my agenda."
   (interactive "P")
-  (dkj/org-sync)
+  ;; (dkj/org-sync)
+  (org-save-all-org-buffers)
   (progn
 	(if (equal major-mode 'org-agenda-mode) (delete-other-windows))
 	(setq current-prefix-arg nil)
@@ -1351,6 +1354,9 @@ and leaving a noweb reference in its place."
 
 ;; Back up by copying instead of moving
 (setq backup-by-copying t)
+
+;; Disable lockfiles (.# symlinks fail on Android shared storage and create sync noise)
+(setq create-lockfiles nil)
 
 ;; Nobody uses double spaces at the end of sentences anymore
 (setq sentence-end-double-space nil)
