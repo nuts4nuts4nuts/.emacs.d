@@ -1436,6 +1436,105 @@ When DROP is non-nil, drop that many leading outline headers first."
              (lambda (_workspace _params) nil)
              (lsp--client-request-handlers client))))
 
+;; Inline Lean 4 in Org-mode: Org-babel (C-c C-c) and live LSP in org-src (C-c ')
+(defvar org-babel-default-header-args:lean4
+  '((:results . "output verbatim"))
+  "Default header arguments for Lean 4 Org-babel source blocks.")
+
+(defvar org-babel-default-header-args:lean
+  org-babel-default-header-args:lean4
+  "Default header arguments for `lean' Org-babel source blocks.")
+
+(defun dkj/lean4--find-lake-root (dir)
+  "Return the nearest ancestor of DIR containing a Lake configuration, or nil."
+  (when dir
+    (or (locate-dominating-file dir "lakefile.lean")
+        (locate-dominating-file dir "lakefile.toml"))))
+
+(defun org-babel-execute:lean4 (body params)
+  "Execute a Lean 4 source block BODY with header PARAMS via `lean --stdin'.
+Uses `lake env lean --stdin' when the block's directory is inside a Lake project."
+  (let* ((full-body (org-babel-expand-body:generic body params))
+         (cmdline (cdr (assq :cmdline params)))
+         (extra-args (if (and (stringp cmdline) (not (string-empty-p cmdline)))
+                         (split-string-and-unquote cmdline)
+                       nil))
+         (lean-exe (or (and (boundp 'lean4-executable-name) lean4-executable-name)
+                       "lean"))
+         (lake-exe (or (and (boundp 'lean4-lake-name) lean4-lake-name)
+                       "lake"))
+         (lake-root (dkj/lean4--find-lake-root default-directory))
+         (default-directory (or lake-root default-directory))
+         (program (if lake-root lake-exe lean-exe))
+         (args (if lake-root
+                   (append (list "env" lean-exe "--stdin") extra-args)
+                 (cons "--stdin" extra-args))))
+    (unless (executable-find program)
+      (user-error "Executable %S not found in `exec-path'" program))
+    (with-temp-buffer
+      (let ((out-buf (current-buffer)))
+        (with-temp-buffer
+          (insert full-body)
+          (unless (bolp) (insert "\n"))
+          (apply #'call-process-region
+                 (point-min) (point-max)
+                 program nil (list out-buf t) nil args)))
+      (string-trim-right (buffer-string)))))
+
+(defalias 'org-babel-execute:lean #'org-babel-execute:lean4)
+
+(defvar-local dkj/lean4-org-src--temp-file nil
+  "Temporary `.lean' file backing a `lean4-mode' `org-src' edit buffer.")
+
+(defun dkj/lean4-org-src--cleanup ()
+  "Delete the temporary `.lean' file created for this `org-src' buffer."
+  (when (and dkj/lean4-org-src--temp-file
+             (file-exists-p dkj/lean4-org-src--temp-file))
+    (ignore-errors (delete-file dkj/lean4-org-src--temp-file))))
+
+(defun dkj/lean4-org-src--sync-temp-file (&rest _)
+  "Sync edited `org-src' buffer contents to its backing temp `.lean' file."
+  (when dkj/lean4-org-src--temp-file
+    (write-region (point-min) (point-max) dkj/lean4-org-src--temp-file nil 'silent)))
+
+(defun dkj/lean4-org-src-setup ()
+  "Attach `lsp-mode' (and `lean4-info') to `lean4-mode' `org-src' edit buffers.
+Skip transient invisible edit buffers (e.g. `org-babel-do-in-edit-buffer'
+triggered on RET/TAB indentation)."
+  (when (and (derived-mode-p 'lean4-mode)
+             (not buffer-file-name)
+             (not (eq org-src-window-setup 'switch-invisibly)))
+    (let* ((params (and (bound-and-true-p org-src--babel-info)
+                        (nth 2 org-src--babel-info)))
+           (block-dir (let ((d (cdr (assq :dir params))))
+                        (and (stringp d) (expand-file-name d))))
+           (lake-root (dkj/lean4--find-lake-root block-dir))
+           (scratch-dir (or (and lake-root block-dir)
+                            (expand-file-name ".cache/lean4-org-src/"
+                                              user-emacs-directory)))
+           (workspace-root (or lake-root scratch-dir)))
+      (make-directory scratch-dir t)
+      (let ((tmp-file (make-temp-file (expand-file-name "org-src-" scratch-dir)
+                                      nil ".lean")))
+        (write-region (point-min) (point-max) tmp-file nil 'silent)
+        (setq-local dkj/lean4-org-src--temp-file tmp-file)
+        (setq-local buffer-file-name tmp-file)
+        (setq-local default-directory scratch-dir)
+        (auto-save-mode -1)
+        (add-hook 'kill-buffer-hook #'dkj/lean4-org-src--cleanup t t)
+        (when (fboundp 'lsp-workspace-folders-add)
+          (lsp-workspace-folders-add workspace-root))
+        (when (and (fboundp 'lsp) (not (bound-and-true-p lsp-mode)))
+          (lsp))))))
+
+(with-eval-after-load 'lean4-mode
+  (advice-add 'lean4-execute :before #'dkj/lean4-org-src--sync-temp-file))
+
+(with-eval-after-load 'org-src
+  (add-to-list 'org-src-lang-modes '("lean" . lean4))
+  (add-to-list 'org-src-lang-modes '("lean4" . lean4))
+  (add-hook 'org-src-mode-hook #'dkj/lean4-org-src-setup t))
+
 (use-package ob-go)
 
 (org-babel-do-load-languages
@@ -2444,6 +2543,37 @@ When multiple matches exist, pick the one closest to APPROX-POS."
 
 (add-hook 'after-save-hook #'dkj/nov-refresh-noter-highlights-on-notes-save)
 
+(defun dkj/org-noter-notes-org-src-setup ()
+  "Keep `org-src' editing inside the `org-noter' notes window.
+Avoids `reorganize-frame' deleting the dedicated document window."
+  (setq-local org-src-window-setup 'current-window))
+
+(defun dkj/org-noter-edit-buffer-org-src-setup ()
+  "Propagate `current-window' setup to `org-src' edit buffers opened from `org-noter'.
+Without this, `org-edit-src-exit' runs `org-src-switch-to-buffer' in the edit
+buffer with the global `reorganize-frame' default and deletes the doc window."
+  (when (and (not (eq org-src-window-setup 'switch-invisibly))
+             (bound-and-true-p org-src--beg-marker))
+    (let ((src-buf (marker-buffer org-src--beg-marker)))
+      (when (and (buffer-live-p src-buf)
+                 (buffer-local-value 'org-noter-notes-mode src-buf))
+        (setq-local org-src-window-setup 'current-window)))))
+
+(defun dkj/org-noter--setup-windows-return-nil (_)
+  "Return nil from `org-noter--setup-windows' so `org-noter--get-doc-window'
+falls through to its second `get-buffer-window' call instead of returning t."
+  nil)
+
+;; Keep `*Org Select*' (used by `org-insert-structure-template', `org-capture', etc.)
+;; below the selected window in the current frame. Otherwise, in an `org-noter'
+;; frame with a dedicated doc window and `split-width-threshold'/`split-height-threshold',
+;; `display-buffer-pop-up-window' fails and `display-buffer-use-some-window' jumps
+;; to another frame (e.g. `consume.org') and leaves you stranded there.
+(add-to-list 'display-buffer-alist
+             '("\\`\\*Org Select\\*\\'"
+               (display-buffer-below-selected)
+               (window-height . 0.4)))
+
 (use-package org-noter
   :config
   (setq org-noter-highlight-selected-text t
@@ -2451,6 +2581,12 @@ When multiple matches exist, pick the one closest to APPROX-POS."
         org-noter-swap-window t)
   ;; God-mode-safe binding for titled note insertion (works alongside `i')
   (define-key org-noter-doc-mode-map (kbd "C-c C-n") #'org-noter-insert-note)
+  (add-hook 'org-noter-notes-mode-hook #'dkj/org-noter-notes-org-src-setup)
+  (with-eval-after-load 'org-src
+    (add-hook 'org-src-mode-hook #'dkj/org-noter-edit-buffer-org-src-setup))
+  (with-eval-after-load 'org-noter-core
+    (advice-add 'org-noter--setup-windows :filter-return
+                #'dkj/org-noter--setup-windows-return-nil))
   (with-eval-after-load 'org-noter-pdf
     (advice-add 'org-noter-pdf--highlight-location :override
                 #'dkj/org-noter-pdf-highlight-location)
