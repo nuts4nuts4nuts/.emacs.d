@@ -3044,6 +3044,36 @@ double quotes."
   (interactive)
   (org-srs-review-start "~/org/"))
 
+(with-eval-after-load 'org-srs-query
+  (require 'cl-lib)
+  (defun dkj/org-srs-query-directory-skip-stversions (orig-fn &rest args)
+    "Skip Syncthing `.stversions' directories during `org-srs-query-directory'."
+    (let ((orig-dfr (symbol-function 'directory-files-recursively))
+          (wrapping nil))
+      (cl-letf (((symbol-function 'directory-files-recursively)
+                 (lambda (dir regexp &optional include-directories predicate follow-symlinks)
+                   (if wrapping
+                       (funcall orig-dfr dir regexp include-directories predicate follow-symlinks)
+                     (let ((wrapping t))
+                       (funcall orig-dfr
+                                dir
+                                regexp
+                                include-directories
+                                (lambda (subdir)
+                                  (and (not (string-equal
+                                             (file-name-nondirectory
+                                              (directory-file-name subdir))
+                                             ".stversions"))
+                                       (cond
+                                        ((functionp predicate) (funcall predicate subdir))
+                                        ((eq predicate t) (file-readable-p subdir))
+                                        (t t))))
+                                follow-symlinks))))))
+        (apply orig-fn args))))
+
+  (advice-add 'org-srs-query-directory :around
+              #'dkj/org-srs-query-directory-skip-stversions))
+
 (defun dkj/org-srs-hook-fold-drawers (&rest _)
   (org-fold-hide-drawer-all))
 (add-hook 'org-srs-item-before-review-hook #'dkj/org-srs-hook-fold-drawers)
