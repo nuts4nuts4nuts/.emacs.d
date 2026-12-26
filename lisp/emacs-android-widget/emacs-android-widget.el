@@ -255,6 +255,12 @@ with `:show-clock' in `emacs-android-widget-define'."
 (defvar emacs-android-widget--last-buffer-state nil
   "List of (BUFFER MODIFIED-TICK WINDOW-START) recorded at last auto-push.")
 
+(defvar emacs-android-widget--last-clock-state nil
+  "Last observed `org-clock' state recorded at last auto-push.")
+
+(defvar emacs-android-widget--closing nil
+  "Non-nil while Emacs is exiting in `emacs-android-widget--on-kill-emacs'.")
+
 (defvar emacs-android-widget--up-offsets (make-hash-table :test #'equal)
   "Hash table mapping widget names to manual upward line offsets.")
 
@@ -955,7 +961,8 @@ instantly with zero scroll animation."
 
 (defun emacs-android-widget--org-clock-info ()
   "Return an alist describing the active `org-clock', or nil if not clocking."
-  (when (and (fboundp 'org-clocking-p)
+  (when (and (not emacs-android-widget--closing)
+             (fboundp 'org-clocking-p)
              (ignore-errors (org-clocking-p)))
     (let* ((raw-task (cond
                       ((and (boundp 'org-clock-heading)
@@ -1207,9 +1214,11 @@ When NAME is non-nil, hint that only widget NAME changed."
 When NAME is a string, include it as the target widget name.  When
 CLOSING is non-nil, signal that Emacs is exiting."
   (let* ((json-encoding-pretty-print nil)
+         (clock-info (unless closing (emacs-android-widget--org-clock-info)))
          (payload `((event . "refresh")
                     ,@(when (stringp name) `((widget . ,name)))
-                    ,@(when closing `((closing . t)))))
+                    ,@(when closing `((closing . t)))
+                    (orgClock . ,clock-info)))
          (line (concat (encode-coding-string (json-encode payload) 'utf-8) "\n"))
          (alive nil))
     (dolist (p emacs-android-widget--event-clients)
@@ -1230,6 +1239,8 @@ When CLOSING is non-nil, mark the event as a final shutdown push."
       (remhash name emacs-android-widget--up-offsets)
     (clrhash emacs-android-widget--up-offsets))
   (emacs-android-widget--record-buffer-state)
+  (when (null name)
+    (emacs-android-widget--record-clock-state))
   (emacs-android-widget--push-event-clients name closing)
   (emacs-android-widget--send-broadcast-now name))
 
@@ -1245,15 +1256,35 @@ When CLOSING is non-nil, mark the event as a final shutdown push."
   (when-let* ((state (emacs-android-widget--current-buffer-state)))
     (setq emacs-android-widget--last-buffer-state state)))
 
+(defun emacs-android-widget--current-clock-state ()
+  "Return a comparable summary of the active `org-clock', or nil if not clocking."
+  (when (and (not emacs-android-widget--closing)
+             (fboundp 'org-clocking-p)
+             (ignore-errors (org-clocking-p)))
+    (list (and (boundp 'org-clock-heading) org-clock-heading)
+          (and (boundp 'org-clock-current-task) org-clock-current-task)
+          (and (boundp 'org-clock-start-time) org-clock-start-time)
+          (and (boundp 'org-clock-effort) org-clock-effort)
+          (and (boundp 'org-clock-task-overrun) org-clock-task-overrun t))))
+
+(defun emacs-android-widget--record-clock-state ()
+  "Record the current `org-clock' state for idle change detection."
+  (setq emacs-android-widget--last-clock-state
+        (emacs-android-widget--current-clock-state)))
+
 (defun emacs-android-widget--on-idle ()
-  "Push a refresh if the visible buffer, contents, or scroll position changed."
+  "Push a refresh if the active clock or visible buffer state changed."
   (when (and emacs-android-widget-mode
              emacs-android-widget-auto-refresh-hooks
              (or emacs-android-widget--event-clients
                  (emacs-android-widget--find-broadcast-program)))
-    (let ((state (emacs-android-widget--current-buffer-state)))
-      (when (and state (not (equal state emacs-android-widget--last-buffer-state)))
-        (emacs-android-widget--notify-now "default")))))
+    (let ((clock-state (emacs-android-widget--current-clock-state))
+          (buf-state (emacs-android-widget--current-buffer-state)))
+      (cond
+       ((not (equal clock-state emacs-android-widget--last-clock-state))
+        (emacs-android-widget--notify-now nil))
+       ((and buf-state (not (equal buf-state emacs-android-widget--last-buffer-state)))
+        (emacs-android-widget--notify-now "default"))))))
 
 ;;;###autoload
 (defun emacs-android-widget-refresh (&optional name immediate)
@@ -1265,7 +1296,13 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
                    ((symbolp name) (symbol-name name))
                    (t name))))
     (if immediate
-        (emacs-android-widget--notify-now key)
+        (progn
+          (when (null key)
+            (when (timerp emacs-android-widget--refresh-timer)
+              (cancel-timer emacs-android-widget--refresh-timer)
+              (setq emacs-android-widget--refresh-timer nil))
+            (setq emacs-android-widget--pending-refresh-names nil))
+          (emacs-android-widget--notify-now key))
       (cond
        ((null key) (setq emacs-android-widget--pending-refresh-names 'all))
        ((eq emacs-android-widget--pending-refresh-names 'all) nil)
@@ -1293,11 +1330,12 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
           (emacs-android-widget--notify-now name)))))))
 
 (defun emacs-android-widget--on-focus-change ()
-  "Push a widget refresh when Emacs loses focus."
+  "Push a widget refresh when Emacs loses or gains focus."
   (when (and emacs-android-widget-mode
-             emacs-android-widget-auto-refresh-hooks
-             (not (frame-focus-state)))
-    (emacs-android-widget-refresh nil t)))
+             emacs-android-widget-auto-refresh-hooks)
+    (if (not (frame-focus-state))
+        (emacs-android-widget-refresh nil t)
+      (emacs-android-widget-refresh nil))))
 
 (defun emacs-android-widget--on-after-save ()
   "Push a debounced widget refresh after saving a buffer."
@@ -1312,10 +1350,10 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
     (emacs-android-widget-refresh "default")))
 
 (defun emacs-android-widget--on-clock-change ()
-  "Push a debounced refresh for all widgets when the active `org-clock' changes."
+  "Push an immediate refresh for all widgets when the active `org-clock' changes."
   (when (and emacs-android-widget-mode
              emacs-android-widget-auto-refresh-hooks)
-    (emacs-android-widget-refresh nil)))
+    (emacs-android-widget-refresh nil t)))
 
 (defun emacs-android-widget--on-kill-emacs ()
   "Push a final widget refresh and briefly serve the fetch before Emacs exits."
@@ -1324,12 +1362,18 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
              (process-live-p emacs-android-widget--server)
              (or emacs-android-widget--event-clients
                  (emacs-android-widget--find-broadcast-program)))
-    (let ((before emacs-android-widget--served-counter)
-          (deadline (+ (float-time) 0.8)))
+    (let ((emacs-android-widget--closing t)
+          (before emacs-android-widget--served-counter)
+          (deadline (+ (float-time) 0.8))
+          (quiet-deadline nil))
       (emacs-android-widget--notify-now nil t)
-      (while (and (= emacs-android-widget--served-counter before)
-                  (< (float-time) deadline))
-        (accept-process-output nil 0.03)))))
+      (while (and (< (float-time) deadline)
+                  (or (= emacs-android-widget--served-counter before)
+                      (and quiet-deadline (< (float-time) quiet-deadline))))
+        (let ((prev emacs-android-widget--served-counter))
+          (accept-process-output nil 0.03)
+          (when (> emacs-android-widget--served-counter prev)
+            (setq quiet-deadline (+ (float-time) 0.12))))))))
 
 ;;; Minimal Loopback HTTP/1.1 Server
 
@@ -1381,13 +1425,18 @@ Unless IMMEDIATE is non-nil, rapid calls are debounced by
               (delq oldest emacs-android-widget--event-clients))
         (ignore-errors (delete-process oldest))))
     (push proc emacs-android-widget--event-clients)
-    (process-send-string
-     proc
-     (concat "HTTP/1.1 200 OK\r\n"
-             "Content-Type: application/x-ndjson; charset=utf-8\r\n"
-             "Cache-Control: no-store\r\n"
-             "Connection: keep-alive\r\n\r\n"
-             "{\"event\":\"connected\"}\n"))))
+    (let* ((json-encoding-pretty-print nil)
+           (hello (encode-coding-string
+                   (json-encode `((event . "connected")
+                                  (orgClock . ,(emacs-android-widget--org-clock-info))))
+                   'utf-8)))
+      (process-send-string
+       proc
+       (concat "HTTP/1.1 200 OK\r\n"
+               "Content-Type: application/x-ndjson; charset=utf-8\r\n"
+               "Cache-Control: no-store\r\n"
+               "Connection: keep-alive\r\n\r\n"
+               hello "\n")))))
 
 (defun emacs-android-widget--dispatch-http (proc method target headers body)
   "Dispatch a parsed HTTP request on PROC.
@@ -1531,6 +1580,7 @@ UTF-8 request body string."
       (progn
         (emacs-android-widget--start-server)
         (emacs-android-widget--record-buffer-state)
+        (emacs-android-widget--record-clock-state)
         (setq emacs-android-widget--idle-timer
               (run-with-idle-timer 1.5 t #'emacs-android-widget--on-idle))
         (add-hook 'after-save-hook #'emacs-android-widget--on-after-save)

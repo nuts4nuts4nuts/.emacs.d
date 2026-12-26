@@ -26,6 +26,8 @@
          (emacs-android-widget--served-counter 0)
          (emacs-android-widget--event-clients nil)
          (emacs-android-widget--last-buffer-state nil)
+         (emacs-android-widget--last-clock-state nil)
+         (emacs-android-widget--closing nil)
          (emacs-android-widget-token nil)
          (emacs-android-widget-broadcast-program nil)
          (emacs-android-widget-auto-refresh-hooks nil))
@@ -352,6 +354,80 @@
                   (should (eq (alist-get 'openEmacs resp) t)))))
             (org-clock-out)
             (should-not (alist-get 'orgClock (emacs-android-widget-snapshot "clock-demo" "dark"))))
+        (when (and (fboundp 'org-clocking-p) (ignore-errors (org-clocking-p)))
+          (ignore-errors (org-clock-cancel)))))))
+
+(ert-deftest eaw-test-org-clock-push-and-idle-reconcile ()
+  (require 'org)
+  (require 'org-clock)
+  (eaw-test--with-clean-state
+    (let ((emacs-android-widget-port 0)
+          (emacs-android-widget-auto-refresh-hooks t)
+          (emacs-android-widget-show-org-clock t)
+          (rx "")
+          (client nil))
+      (unwind-protect
+          (with-temp-buffer
+            (org-mode)
+            (insert "* TODO Read fiction\n")
+            (goto-char (point-min))
+            (emacs-android-widget-mode 1)
+            (let ((port (process-contact emacs-android-widget--server :service)))
+              (setq client
+                    (make-network-process
+                     :name "eaw-test-clock-events"
+                     :host "127.0.0.1"
+                     :service port
+                     :family 'ipv4
+                     :coding 'binary
+                     :noquery t
+                     :filter (lambda (_p chunk) (setq rx (concat rx chunk)))
+                     :sentinel #'ignore))
+              (process-send-string
+               client
+               (format "GET /events HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" port)))
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (not (string-match-p "\"connected\"" rx))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.02)))
+            (should (string-match-p "\"orgClock\":null" rx))
+
+            (setq rx "")
+            (org-clock-in)
+            (let ((deadline (+ (float-time) 1.0)))
+              (while (and (not (string-match-p "\"Read fiction\"" rx))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.02)))
+            (should (string-match-p "\"event\":\"refresh\"" rx))
+            (should (string-match-p "\"Read fiction\"" rx))
+
+            (let ((emacs-android-widget--closing t))
+              (should-not (alist-get 'orgClock (emacs-android-widget-snapshot (buffer-name) "dark"))))
+
+            (setq rx "")
+            (org-clock-out)
+            (let ((deadline (+ (float-time) 1.0)))
+              (while (and (not (string-match-p "\"orgClock\":null" rx))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.02)))
+            (should (string-match-p "\"event\":\"refresh\"" rx))
+            (should (string-match-p "\"orgClock\":null" rx))
+
+            (org-clock-in)
+            (accept-process-output nil 0.05)
+            (setq rx "")
+            (move-marker org-clock-marker nil)
+            (setq org-clock-current-task nil)
+            (emacs-android-widget--on-idle)
+            (let ((deadline (+ (float-time) 1.0)))
+              (while (and (not (string-match-p "\"orgClock\":null" rx))
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.02)))
+            (should (string-match-p "\"event\":\"refresh\"" rx))
+            (should (string-match-p "\"orgClock\":null" rx))
+            (should-not (string-match-p "\"widget\":\"default\"" rx)))
+        (when (and client (process-live-p client))
+          (delete-process client))
         (when (and (fboundp 'org-clocking-p) (ignore-errors (org-clocking-p)))
           (ignore-errors (org-clock-cancel)))))))
 
