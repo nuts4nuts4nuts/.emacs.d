@@ -352,6 +352,13 @@
                              '((widget . "clock-demo") (action . "__org_clock_goto__")))))
                   (should went-to-clock)
                   (should (eq (alist-get 'openEmacs resp) t)))))
+            (let* ((resp (emacs-android-widget--handle-tap
+                          '((widget . "clock-demo") (action . "__org_clock_out__"))))
+                   (snap (alist-get 'snapshot resp)))
+              (should (eq (alist-get 'openEmacs resp) :json-false))
+              (should-not (org-clocking-p))
+              (should-not (alist-get 'orgClock snap)))
+            (org-clock-in)
             (org-clock-out)
             (should-not (alist-get 'orgClock (emacs-android-widget-snapshot "clock-demo" "dark"))))
         (when (and (fboundp 'org-clocking-p) (ignore-errors (org-clocking-p)))

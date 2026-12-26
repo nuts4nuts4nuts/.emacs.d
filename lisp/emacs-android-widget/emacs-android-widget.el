@@ -58,6 +58,7 @@
 (declare-function org-clocking-p "org-clock" ())
 (declare-function org-clock-get-clock-string "org-clock" ())
 (declare-function org-clock-goto "org-clock" (&optional select))
+(declare-function org-clock-out "org-clock" (&optional switch-to-state fail-quietly at-time))
 
 (defgroup emacs-android-widget nil
   "Mirror live Emacs buffers to an Android home-screen widget."
@@ -1127,6 +1128,12 @@ instantly with zero scroll animation."
                  (fboundp 'org-clock-goto))
         (ignore-errors (org-clock-goto)))
       (setq open-emacs t))
+     ((equal action "__org_clock_out__")
+      (when (and (fboundp 'org-clocking-p)
+                 (ignore-errors (org-clocking-p))
+                 (fboundp 'org-clock-out))
+        (ignore-errors (org-clock-out)))
+      (setq open-emacs nil))
      (spec
       (cond
        ((equal action "__scroll_up__")
