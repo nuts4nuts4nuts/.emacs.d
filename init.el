@@ -604,7 +604,7 @@ ITEMS is a list of item definitions, where each definition is:
              (lambda (keys)
                (mapcar (lambda (k)
                          (list k
-                               (if-let ((todo (get-text-property 0 'dkj-todo k)))
+                               (if-let* ((todo (get-text-property 0 'dkj-todo k)))
                                    (format "%-5s " (propertize todo 'face (org-get-todo-face todo))) 
                                  "      ")
                                (propertize (format "   | %s" (get-text-property 0 'dkj-path k)) 
@@ -1937,7 +1937,7 @@ Works with both Android touchscreens (`touchscreen-begin') and mouse clicks."
           (setq done t)))))
     (if (not posn)
         (message "Cancelled")
-      (if-let ((annot (dkj/pdf--annot-near-posn posn)))
+      (if-let* ((annot (dkj/pdf--annot-near-posn posn)))
           (progn
             (pdf-annot-delete annot)
             (when (and buffer-file-name (buffer-modified-p))
@@ -1955,7 +1955,7 @@ Works with both Android touchscreens (`touchscreen-begin') and mouse clicks."
   (if (and (bound-and-true-p org-noter--session)
            (fboundp 'org-noter-kill-session))
       (progn
-        (when-let ((notes-buf (ignore-errors (org-noter--session-notes-buffer org-noter--session))))
+        (when-let* ((notes-buf (ignore-errors (org-noter--session-notes-buffer org-noter--session))))
           (when (buffer-live-p notes-buf)
             (with-current-buffer (or (buffer-base-buffer notes-buf) notes-buf)
               (when (and buffer-file-name (buffer-modified-p))
@@ -2505,7 +2505,7 @@ When multiple matches exist, pick the one closest to APPROX-POS."
     (dolist (entry (dkj/nov--collect-noter-quotes
                     (bound-and-true-p nov-file-name)
                     nov-documents-index))
-      (when-let ((span (dkj/nov--find-quote-span (cdr entry) (car entry))))
+      (when-let* ((span (dkj/nov--find-quote-span (cdr entry) (car entry))))
         (let ((ov (make-overlay (car span) (cdr span))))
           (overlay-put ov 'face 'dkj/nov-noter-highlight-face)
           (overlay-put ov 'dkj/nov-noter-highlight t)
@@ -2575,6 +2575,9 @@ falls through to its second `get-buffer-window' call instead of returning t."
                (window-height . 0.4)))
 
 (use-package org-noter
+  :init
+  ;; Skip djvu-read-mode since the `djvu' package isn't installed.
+  (setq org-noter-supported-modes '(doc-view-mode pdf-view-mode nov-mode))
   :config
   (setq org-noter-highlight-selected-text t
         org-noter-max-short-selected-text-length 0
@@ -2780,6 +2783,41 @@ falls through to its second `get-buffer-window' call instead of returning t."
                  (if dkj/agent-shell-yolo-mode "enabled" "disabled")
                  (buffer-name shell-buffer)))))
 
+  (defun dkj/agent-shell-antigravity-send-buffer-yolo (&optional directory)
+    "Start a new Antigravity `agent-shell' session in YOLO mode and send the buffer.
+Starts the session in DIRECTORY, prompting with `read-directory-name' when
+called interactively (defaulting to the current project or `default-directory')."
+    (interactive
+     (let ((text (string-trim (buffer-substring-no-properties (point-min) (point-max)))))
+       (when (string-empty-p text)
+         (user-error "Buffer is empty"))
+       (list (read-directory-name "Session directory: "
+                                  (agent-shell--new-shell-cwd)
+                                  nil t))))
+    (let ((text (string-trim (buffer-substring-no-properties (point-min) (point-max))))
+          (origin (point-marker)))
+      (when (string-empty-p text)
+        (user-error "Buffer is empty"))
+      (let* ((location (file-name-as-directory
+                        (expand-file-name (or directory (agent-shell--new-shell-cwd)))))
+             (shell-buffer (agent-shell--start
+                            :config (agent-shell-antigravity-make-agent-config)
+                            :cwd location
+                            :session-strategy 'new
+                            :new-session t
+                            :no-focus t)))
+        (with-current-buffer shell-buffer
+          (dkj/agent-shell-yolo-mode 1))
+        (if agent-shell-prefer-viewport-interaction
+            (agent-shell-viewport--show-buffer :shell-buffer shell-buffer)
+          (agent-shell--display-buffer shell-buffer))
+        (agent-shell--insert-to-shell-buffer
+         :text text
+         :submit t
+         :no-focus t
+         :shell-buffer shell-buffer)
+        (agent-shell--push-origin origin))))
+
   (defvar dkj/agent-shell-allowed-read-commands
     '("grep" "egrep" "fgrep" "rg" "ag"
       "git grep" "git status" "git diff" "git log"
@@ -2948,7 +2986,7 @@ double quotes."
         agent-shell-notifications-shell-visible-function
         #'dkj/agent-shell-buffer-focused-p))
 
-(define-key dkj-keys (kbd "C-d") #'agent-shell)
+(define-key dkj-keys (kbd "C-d") #'dkj/agent-shell-antigravity-send-buffer-yolo)
 
 (defvar-keymap dkj/org-srs-review-keys-mode-map
   :doc "Keymap active while reviewing with `org-srs'.")
