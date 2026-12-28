@@ -3175,9 +3175,78 @@ New hot terminal just dropped
   :ensure t)
 
 ;; temp ghostel TRAMP fix until TRAMP fixes itself
-(define-advice ghostel-create (:around (orig-fn &rest args) disable-tramp-direct-async)
+(defun dkj/ghostel--disable-tramp-direct-async (orig-fn &rest args)
+  "Disable `tramp-direct-async-process-p' while spawning a ghostel process."
   (cl-letf (((symbol-function 'tramp-direct-async-process-p) #'ignore))
     (apply orig-fn args)))
+(advice-add 'ghostel-create :around #'dkj/ghostel--disable-tramp-direct-async)
+(advice-add 'ghostel-exec :around #'dkj/ghostel--disable-tramp-direct-async)
+
+(defun dkj/ghostel-agy--default-directory ()
+  "Return the default directory for a new `agy' ghostel session.
+Prefers the current project root if any, falling back to `default-directory'."
+  (expand-file-name
+   (or (when-let* ((proj (ignore-errors (project-current))))
+         (project-root proj))
+       default-directory)))
+
+(defun dkj/ghostel-agy--buffer-text ()
+  "Return the trimmed active region or visible buffer text."
+  (string-trim
+   (if (use-region-p)
+       (buffer-substring-no-properties (region-beginning) (region-end))
+     (buffer-substring-no-properties (point-min) (point-max)))))
+
+(defun dkj/ghostel-agy-send-buffer-yolo (&optional directory)
+  "Start a Ghostel terminal running `agy --dangerously-skip-permissions'.
+Sends the active region (or the current visible buffer, respecting narrowing)
+as the initial interactive prompt via `--prompt-interactive'.
+Starts the session in DIRECTORY, prompting with `read-directory-name' when
+called interactively (defaulting to the current project or `default-directory')."
+  (interactive
+   (let ((text (dkj/ghostel-agy--buffer-text)))
+     (when (string-empty-p text)
+       (user-error (if (use-region-p) "Region is empty" "Buffer is empty")))
+     (list (read-directory-name "Session directory: "
+                                (dkj/ghostel-agy--default-directory)
+                                nil t))))
+  (let ((text (dkj/ghostel-agy--buffer-text)))
+    (when (string-empty-p text)
+      (user-error (if (use-region-p) "Region is empty" "Buffer is empty")))
+    (when (> (string-bytes text) 120000)
+      (user-error "Prompt is too large (%d bytes) for command-line argument"
+                  (string-bytes text)))
+    (require 'ghostel)
+    (let* ((location (file-name-as-directory
+                      (expand-file-name
+                       (or directory (dkj/ghostel-agy--default-directory)))))
+           (dir-name (file-name-nondirectory (directory-file-name location)))
+           (remote (file-remote-p location))
+           (base-name (format "*agy:%s%s*"
+                              (if (string-empty-p dir-name) "/" dir-name)
+                              (if remote
+                                  (concat "@" (string-trim remote "/" ":"))
+                                "")))
+           (buf (generate-new-buffer base-name)))
+      (condition-case err
+          (progn
+            (with-current-buffer buf
+              (setq default-directory location)
+              (ghostel-mode))
+            (pop-to-buffer buf)
+            (ghostel-exec
+             buf "agy"
+             (list "--dangerously-skip-permissions"
+                   (concat "--prompt-interactive=" text))
+             `((kind . exec)
+               (command . ("agy" "--dangerously-skip-permissions"))))
+            buf)
+        ((error quit)
+         (when (buffer-live-p buf)
+           (kill-buffer buf))
+         (signal (car err) (cdr err)))))))
+
+(define-key dkj-keys (kbd "C-d") #'dkj/ghostel-agy-send-buffer-yolo)
 
 ;; Make system notifications work from ghostel on macos and android
 (use-package alert
@@ -3376,41 +3445,6 @@ Agentic IDE experience for Emacs?
                  (if dkj/agent-shell-yolo-mode "enabled" "disabled")
                  (buffer-name shell-buffer)))))
 
-  (defun dkj/agent-shell-antigravity-send-buffer-yolo (&optional directory)
-    "Start a new Antigravity `agent-shell' session in YOLO mode and send the buffer.
-Starts the session in DIRECTORY, prompting with `read-directory-name' when
-called interactively (defaulting to the current project or `default-directory')."
-    (interactive
-     (let ((text (string-trim (buffer-substring-no-properties (point-min) (point-max)))))
-       (when (string-empty-p text)
-         (user-error "Buffer is empty"))
-       (list (read-directory-name "Session directory: "
-                                  (agent-shell--new-shell-cwd)
-                                  nil t))))
-    (let ((text (string-trim (buffer-substring-no-properties (point-min) (point-max))))
-          (origin (point-marker)))
-      (when (string-empty-p text)
-        (user-error "Buffer is empty"))
-      (let* ((location (file-name-as-directory
-                        (expand-file-name (or directory (agent-shell--new-shell-cwd)))))
-             (shell-buffer (agent-shell--start
-                            :config (agent-shell-antigravity-make-agent-config)
-                            :cwd location
-                            :session-strategy 'new
-                            :new-session t
-                            :no-focus t)))
-        (with-current-buffer shell-buffer
-          (dkj/agent-shell-yolo-mode 1))
-        (if agent-shell-prefer-viewport-interaction
-            (agent-shell-viewport--show-buffer :shell-buffer shell-buffer)
-          (agent-shell--display-buffer shell-buffer))
-        (agent-shell--insert-to-shell-buffer
-         :text text
-         :submit t
-         :no-focus t
-         :shell-buffer shell-buffer)
-        (agent-shell--push-origin origin))))
-
   (defvar dkj/agent-shell-allowed-read-commands
     '("grep" "egrep" "fgrep" "rg" "ag"
       "git grep" "git status" "git diff" "git log"
@@ -3578,8 +3612,6 @@ double quotes."
   (setq agent-shell-notifications-idle-notifications nil
         agent-shell-notifications-shell-visible-function
         #'dkj/agent-shell-buffer-focused-p))
-
-(define-key dkj-keys (kbd "C-d") #'dkj/agent-shell-antigravity-send-buffer-yolo)
 #+end_src
 
 *** org-srs
