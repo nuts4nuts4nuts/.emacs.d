@@ -2942,7 +2942,56 @@ double quotes."
   :vc (:url "https://github.com/junyi-hou/agent-shell-tramp" :rev :newest)
   :after agent-shell
   :config
-  (agent-shell-tramp-mode 1))
+  (agent-shell-tramp-mode 1)
+
+  (defun dkj/agent-shell-tramp--rewrite-markdown-url (url &optional wrap-file-uri)
+    "Rewrite remote-local file URL for the current TRAMP `default-directory'.
+When `default-directory' is remote (via TRAMP), prepend its remote prefix
+to absolute paths, `~' paths, and `file://' / `file:' URIs so
+`agent-shell-markdown' resolves them on the remote host instead of locally.
+When WRAP-FILE-URI is non-nil, wrap TRAMP paths with `file://' so
+`agent-shell-markdown--parse-local-link' preserves `:line' / `#L' suffixes
+despite the colons in TRAMP prefixes."
+    (if-let* (((stringp url))
+              (remote (file-remote-p default-directory)))
+        (cond
+         ((string-prefix-p "file://" url)
+          (let ((rest (substring url (length "file://"))))
+            (if (and (not (file-remote-p rest))
+                     (or (string-prefix-p "/" rest)
+                         (string-prefix-p "~" rest)))
+                (concat "file://" remote rest)
+              url)))
+         ((string-prefix-p "file:" url)
+          (let ((rest (substring url (length "file:"))))
+            (if (and (not (file-remote-p rest))
+                     (or (string-prefix-p "/" rest)
+                         (string-prefix-p "~" rest)))
+                (concat (if wrap-file-uri "file://" "") remote rest)
+              url)))
+         ((file-remote-p url)
+          (if wrap-file-uri
+              (concat "file://" url)
+            url))
+         ((or (and (string-prefix-p "/" url)
+                   (not (string-prefix-p "//" url)))
+              (string-prefix-p "~" url))
+          (concat (if wrap-file-uri "file://" "") remote url))
+         (t url))
+      url))
+
+  (defun dkj/agent-shell-tramp--parse-local-link-advice (orig-fn url)
+    "Resolve markdown file links relative to the TRAMP host when remote."
+    (funcall orig-fn (dkj/agent-shell-tramp--rewrite-markdown-url url t)))
+
+  (defun dkj/agent-shell-tramp--resolve-image-url-advice (orig-fn url &rest args)
+    "Resolve markdown image/file preview paths relative to the TRAMP host."
+    (apply orig-fn (dkj/agent-shell-tramp--rewrite-markdown-url url nil) args))
+
+  (advice-add 'agent-shell-markdown--parse-local-link
+              :around #'dkj/agent-shell-tramp--parse-local-link-advice)
+  (advice-add 'agent-shell-markdown--resolve-image-url
+              :around #'dkj/agent-shell-tramp--resolve-image-url-advice))
 
 (use-package agent-shell-notifications
   :vc (:url "https://github.com/zackattackz/agent-shell-notifications"
