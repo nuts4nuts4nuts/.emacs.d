@@ -9,7 +9,6 @@
 :END:
 
 Hello! This is an org-mode file that automatically generates an init.el file for emacs configuration. Cool, huh?
-test
 
 ** Lexical binding
 :PROPERTIES:
