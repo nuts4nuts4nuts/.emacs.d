@@ -2803,7 +2803,7 @@ Please act as my tutor.
 Try to understand what I know about the topic and what I'm missing.
 Guide me to answers and memory aids following best known evidence on learning and retaining information.
 Help me understand trade offs.
-It's important that I understand /why/ things are the way they are, not just what they are."
+It's important that I understand *why* things are the way they are, not just what they are."
     "Prefix prepended to region or buffer text for `agent-shell' question YOLO sessions.
 Used by `dkj/agent-shell-send-buffer-question-yolo'."
     :type 'string
