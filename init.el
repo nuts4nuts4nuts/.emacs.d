@@ -2783,25 +2783,105 @@ falls through to its second `get-buffer-window' call instead of returning t."
                  (if dkj/agent-shell-yolo-mode "enabled" "disabled")
                  (buffer-name shell-buffer)))))
 
-  (defun dkj/agent-shell-antigravity-send-buffer-yolo (&optional directory)
-    "Start a new Antigravity `agent-shell' session in YOLO mode and send the buffer.
+  (defcustom dkj/agent-shell-task-prompt-prefix
+    "This is a prompt for a task.
+Your /goal is to implement the resolution of the task and create a commit.
+I will take it from there.
+This is not a conversational session, so I cannot respond to any questions you may have.
+Before you start resolving the task, please read through thoroughly, research any unknowns, and list any assumptions you will be making going into the resolution.
+When you create the commit message, include the below task description, in full, in the message in a collapsed section titled TASK DESCRIPTION.
+
+Here is the task description:"
+    "Prefix prepended to buffer text for `agent-shell' task YOLO sessions.
+Used by `dkj/agent-shell-send-buffer-task-yolo'."
+    :type 'string
+    :group 'agent-shell)
+
+  (defun dkj/agent-shell--read-send-buffer-directory ()
+    "Ensure the current buffer is non-empty and prompt for a session directory."
+    (let ((text (string-trim (buffer-substring-no-properties (point-min) (point-max)))))
+      (when (string-empty-p text)
+        (user-error "Buffer is empty"))
+      (read-directory-name "Session directory: "
+                           (agent-shell--new-shell-cwd)
+                           nil t)))
+
+  (defun dkj/agent-shell--read-send-buffer-args (&optional select-agent)
+    "Prompt for a send-buffer directory, and an agent config if SELECT-AGENT."
+    (let* ((dir (dkj/agent-shell--read-send-buffer-directory))
+           (config (when select-agent
+                     (or (agent-shell-select-config :prompt "Start new agent: ")
+                         (user-error "No agent config found")))))
+      (list dir config)))
+
+  (defcustom dkj/agent-shell-send-buffer-agent-config
+    'antigravity
+    "Default agent configuration for `dkj/agent-shell-send-buffer-*' commands.
+Used by `dkj/agent-shell-send-buffer-yolo' and
+`dkj/agent-shell-send-buffer-task-yolo' to produce the `:config' value
+passed to `agent-shell--start'.
+
+Accepted values:
+- nil: Use `agent-shell-preferred-agent-config' if set for automatic
+  selection, otherwise prompt with `agent-shell-select-config'.
+- A symbol naming an agent identifier in `agent-shell-agent-configs'
+  (e.g. `antigravity', `claude-code', `codex', `gemini-cli').
+- A function of no arguments returning an `agent-shell' config alist.
+- A full `agent-shell' configuration alist."
+    :type '(choice (const :tag "Use agent-shell default / prompt" nil)
+                   (symbol :tag "Agent identifier")
+                   (function :tag "Config maker function")
+                   (alist :tag "Full configuration"
+                          :key-type symbol :value-type sexp))
+    :group 'agent-shell)
+
+  (defun dkj/agent-shell--resolve-agent-config (&optional config)
+    "Resolve CONFIG (or `dkj/agent-shell-send-buffer-agent-config') to a config.
+When the effective spec is nil, fall back to
+`agent-shell-preferred-agent-config' if configured for automatic selection,
+otherwise prompt via `agent-shell-select-config'."
+    (let ((spec (or config dkj/agent-shell-send-buffer-agent-config)))
+      (cond
+       ((null spec)
+        (or (agent-shell--auto-preferred-config)
+            (agent-shell-select-config :prompt "Start new agent: ")
+            (user-error "No agent config found")))
+       ((functionp spec)
+        (or (funcall spec)
+            (user-error "Agent config function `%S' returned nil" spec)))
+       ((symbolp spec)
+        (or (agent-shell--resolve-config-designator spec)
+            (user-error "Unknown agent config identifier: %S" spec)))
+       ((and (listp spec) (consp (car spec)))
+        spec)
+       (t
+        (user-error "Invalid agent config: %S" spec)))))
+
+  (defun dkj/agent-shell-send-buffer-yolo (&optional directory prefix config)
+    "Start a new `agent-shell' session in YOLO mode and send the buffer.
 Starts the session in DIRECTORY, prompting with `read-directory-name' when
-called interactively (defaulting to the current project or `default-directory')."
+called interactively (defaulting to the current project or `default-directory').
+When PREFIX is a non-empty string, prepend it to the buffer contents.
+CONFIG specifies the agent configuration (a symbol identifier, config maker
+function, config alist, or nil to use
+`dkj/agent-shell-send-buffer-agent-config').  When called interactively with a
+prefix argument, prompt to select an agent."
     (interactive
-     (let ((text (string-trim (buffer-substring-no-properties (point-min) (point-max)))))
-       (when (string-empty-p text)
-         (user-error "Buffer is empty"))
-       (list (read-directory-name "Session directory: "
-                                  (agent-shell--new-shell-cwd)
-                                  nil t))))
+     (pcase-let ((`(,dir ,agent-config)
+                  (dkj/agent-shell--read-send-buffer-args current-prefix-arg)))
+       (list dir nil agent-config)))
     (let ((text (string-trim (buffer-substring-no-properties (point-min) (point-max))))
           (origin (point-marker)))
       (when (string-empty-p text)
         (user-error "Buffer is empty"))
+      (when (and (stringp prefix)
+                 (not (string-empty-p (string-trim prefix))))
+        (setq text (concat (string-trim-right prefix) "\n\n" text)))
       (let* ((location (file-name-as-directory
                         (expand-file-name (or directory (agent-shell--new-shell-cwd)))))
+             (resolved-config (dkj/agent-shell--resolve-agent-config config))
              (shell-buffer (agent-shell--start
-                            :config (agent-shell-antigravity-make-agent-config)
+                            :config resolved-config
                             :cwd location
                             :session-strategy 'new
                             :new-session t
@@ -2817,6 +2897,20 @@ called interactively (defaulting to the current project or `default-directory').
          :no-focus t
          :shell-buffer shell-buffer)
         (agent-shell--push-origin origin))))
+
+  (defun dkj/agent-shell-send-buffer-task-yolo (&optional directory config)
+    "Start a new YOLO `agent-shell' session with the task prompt prefix.
+Calls `dkj/agent-shell-send-buffer-yolo' in DIRECTORY with
+`dkj/agent-shell-task-prompt-prefix' prepended to the buffer contents.
+CONFIG specifies the agent configuration (see
+`dkj/agent-shell-send-buffer-yolo').  When called interactively with a
+prefix argument, prompt to select an agent."
+    (interactive
+     (dkj/agent-shell--read-send-buffer-args current-prefix-arg))
+    (dkj/agent-shell-send-buffer-yolo
+     directory
+     dkj/agent-shell-task-prompt-prefix
+     config))
 
   (defvar dkj/agent-shell-allowed-read-commands
     '("grep" "egrep" "fgrep" "rg" "ag"
@@ -3035,7 +3129,8 @@ despite the colons in TRAMP prefixes."
         agent-shell-notifications-shell-visible-function
         #'dkj/agent-shell-buffer-focused-p))
 
-(define-key dkj-keys (kbd "C-d") #'dkj/agent-shell-antigravity-send-buffer-yolo)
+(define-key dkj-keys (kbd "C-d") #'dkj/agent-shell-send-buffer-yolo)
+(define-key dkj-keys (kbd "C-o") #'dkj/agent-shell-send-buffer-task-yolo)
 
 (defvar-keymap dkj/org-srs-review-keys-mode-map
   :doc "Keymap active while reviewing with `org-srs'.")
