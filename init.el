@@ -2619,9 +2619,268 @@ falls through to its second `get-buffer-window' call instead of returning t."
   :ensure t)
 
 ;; temp ghostel TRAMP fix until TRAMP fixes itself
-(define-advice ghostel-create (:around (orig-fn &rest args) disable-tramp-direct-async)
+(defun dkj/ghostel--disable-tramp-direct-async (orig-fn &rest args)
+  "Disable `tramp-direct-async-process-p' while spawning a ghostel process."
   (cl-letf (((symbol-function 'tramp-direct-async-process-p) #'ignore))
     (apply orig-fn args)))
+(advice-add 'ghostel-create :around #'dkj/ghostel--disable-tramp-direct-async)
+(advice-add 'ghostel-exec :around #'dkj/ghostel--disable-tramp-direct-async)
+
+(defcustom dkj/ghostel-agy-executable "agy"
+  "Executable name or path for the `agy' CLI."
+  :type 'string
+  :group 'ghostel)
+
+(defcustom dkj/ghostel-agy-shpool-executable "shpool"
+  "Executable name or path for `shpool'."
+  :type 'string
+  :group 'ghostel)
+
+(defcustom dkj/ghostel-agy-task-prompt-prefix
+  "This is a prompt for a task.
+Your /goal is to implement the resolution of the task and create a commit.
+I will take it from there.
+This is not a conversational session, so I cannot respond to any questions you may have.
+Before you start resolving the task, please read through thoroughly, research any unknowns, and list any assumptions you will be making going into the resolution.
+When you create the commit message, include the below task description, in full, in the message in a collapsed section titled TASK DESCRIPTION.
+
+Here is the task description:"
+  "Prefix prepended to region or buffer text for `agy' task YOLO sessions.
+Used by `dkj/ghostel-agy-send-buffer-task-yolo'."
+  :type 'string
+  :group 'ghostel)
+
+(defcustom dkj/ghostel-agy-question-prompt-prefix
+  "This is a prompt for learning.
+Please act as my tutor.
+Try to understand what I know about the topic and what I'm missing.
+Guide me to answers and memory aids following best known evidence on learning and retaining information.
+Help me understand trade offs.
+It's important that I understand *why* things are the way they are, not just what they are."
+  "Prefix prepended to region or buffer text for `agy' question YOLO sessions.
+Used by `dkj/ghostel-agy-send-buffer-question-yolo'."
+  :type 'string
+  :group 'ghostel)
+
+(defun dkj/ghostel-agy--default-directory ()
+  "Return the default directory for a new `agy' ghostel session.
+Prefers the current project root if any, falling back to `default-directory'."
+  (expand-file-name
+   (or (when-let* ((proj (ignore-errors (project-current))))
+         (project-root proj))
+       default-directory)))
+
+(defun dkj/ghostel-agy--send-buffer-text ()
+  "Return trimmed text from the active region, or the visible buffer.
+Signal a `user-error' if the selected text is empty."
+  (let* ((region-active (use-region-p))
+         (beg (if region-active (region-beginning) (point-min)))
+         (end (if region-active (region-end) (point-max)))
+         (text (string-trim (buffer-substring-no-properties beg end))))
+    (when (string-empty-p text)
+      (user-error (if region-active "Region is empty" "Buffer is empty")))
+    text))
+
+(defun dkj/ghostel-agy--default-session-name (directory)
+  "Generate a unique `shpool' session name for DIRECTORY."
+  (let* ((local-dir (directory-file-name (file-local-name directory)))
+         (base (file-name-nondirectory local-dir))
+         (sanitized (replace-regexp-in-string
+                     "[^[:alnum:]._-]+" "-"
+                     (if (string-empty-p base) "root" base)))
+         (sanitized (string-trim sanitized "-+" "-+")))
+    (format "agy-%s-%s"
+            (if (or (string-empty-p sanitized)
+                    (member sanitized '("." "..")))
+                "root"
+              sanitized)
+            (format-time-string "%Y%m%d-%H%M%S"))))
+
+(defun dkj/ghostel-agy--validate-session-name (name)
+  "Validate and return trimmed `shpool' session NAME."
+  (let ((trimmed (string-trim (or name ""))))
+    (cond
+     ((string-empty-p trimmed)
+      (user-error "Session name cannot be empty"))
+     ((member trimmed '("." ".."))
+      (user-error "Session name cannot be `.' or `..'"))
+     ((string-prefix-p "-" trimmed)
+      (user-error "Session name cannot start with `-'"))
+     ((string-match-p "[[:space:]/\\{\\}]" trimmed)
+      (user-error "Session name cannot contain whitespace, `/', `{', or `}'"))
+     (t trimmed))))
+
+(defun dkj/ghostel-agy--read-send-buffer-args (&optional prompt-session)
+  "Prompt for a directory, and a `shpool' session name if PROMPT-SESSION."
+  (dkj/ghostel-agy--send-buffer-text)
+  (let* ((dir (read-directory-name "Session directory: "
+                                   (dkj/ghostel-agy--default-directory)
+                                   nil t))
+         (session (when prompt-session
+                    (dkj/ghostel-agy--validate-session-name
+                     (read-string "shpool session name: "
+                                  (dkj/ghostel-agy--default-session-name dir))))))
+    (list dir session)))
+
+(defun dkj/ghostel-agy--posix-single-quote (str)
+  "Return STR single-quoted for POSIX sh and `shpool' (`shell-words')."
+  (concat "'" (replace-regexp-in-string "'" "'\\''" str t t) "'"))
+
+(defun dkj/ghostel-agy--resolve-executable (program directory)
+  "Resolve PROGRAM on DIRECTORY's host (local or TRAMP remote).
+Returns the host-local executable path, or nil if not found."
+  (let* ((default-directory directory)
+         (remote (file-remote-p directory))
+         (found (executable-find program remote)))
+    (when found
+      (file-local-name found))))
+
+(defun dkj/ghostel-agy--build-shpool-cmd (local-prompt-file agy-program)
+  "Build `shpool attach --cmd' to run AGY-PROGRAM with LOCAL-PROMPT-FILE.
+Avoids `{' and `}' so `shpool' template parsing cannot fail or expand the
+prompt, loads the user's login shell environment when supported, reads and
+deletes LOCAL-PROMPT-FILE, and execs AGY-PROGRAM."
+  (let* ((inner-script
+          "p=$(cat -- \"$1\"); rm -f -- \"$1\"; exec \"$2\" --dangerously-skip-permissions --prompt-interactive=\"$p\"")
+         (outer-script
+          (concat
+           "s=\"$SHELL\"; [ -x \"$s\" ] || s=/bin/sh; "
+           "case \"$s\" in "
+           "*/bash|*/zsh|*/sh|*/dash|*/ksh|*/ash) "
+           "exec \"$s\" -l -c "
+           (dkj/ghostel-agy--posix-single-quote inner-script)
+           " _ \"$1\" \"$2\" ;; "
+           "*) "
+           inner-script
+           " ;; esac")))
+    (mapconcat #'dkj/ghostel-agy--posix-single-quote
+               (list "/bin/sh" "-c" outer-script "_" local-prompt-file agy-program)
+               " ")))
+
+(defun dkj/ghostel-agy-send-buffer-yolo (&optional directory prefix session-name)
+  "Start a Ghostel terminal running `agy --dangerously-skip-permissions'.
+If the region is active, send its contents; otherwise send the visible buffer
+as the initial interactive prompt via `--prompt-interactive'.
+Starts the session in DIRECTORY, prompting with `read-directory-name' when
+called interactively (defaulting to the current project or `default-directory').
+When PREFIX is a non-empty string, prepend it to the sent text.
+When `shpool' is available on the target host, launches `agy' inside a new
+`shpool' session named SESSION-NAME (defaulting to an auto-generated unique
+name); otherwise falls back to running `agy' directly in Ghostel.
+When called interactively with a prefix argument, prompt for SESSION-NAME."
+  (interactive
+   (pcase-let ((`(,dir ,session)
+                (dkj/ghostel-agy--read-send-buffer-args current-prefix-arg)))
+     (list dir nil session)))
+  (let ((region-active (use-region-p))
+        (text (dkj/ghostel-agy--send-buffer-text))
+        (origin (point-marker)))
+    (when (and (stringp prefix)
+               (not (string-empty-p (string-trim prefix))))
+      (setq text (concat (string-trim-right prefix) "\n\n" text)))
+    (when (> (string-bytes text) 120000)
+      (user-error "Prompt is too large (%d bytes) for command-line argument"
+                  (string-bytes text)))
+    (require 'ghostel)
+    (let* ((location (file-name-as-directory
+                      (expand-file-name
+                       (or directory (dkj/ghostel-agy--default-directory)))))
+           (remote (file-remote-p location))
+           (remote-suffix (if remote
+                              (concat "@" (string-trim remote "/" ":"))
+                            ""))
+           (shpool-bin (dkj/ghostel-agy--resolve-executable
+                        dkj/ghostel-agy-shpool-executable location))
+           (agy-bin (or (dkj/ghostel-agy--resolve-executable
+                         dkj/ghostel-agy-executable location)
+                        dkj/ghostel-agy-executable))
+           (resolved-session
+            (when shpool-bin
+              (if session-name
+                  (dkj/ghostel-agy--validate-session-name session-name)
+                (dkj/ghostel-agy--default-session-name location))))
+           (dir-name (file-name-nondirectory
+                      (directory-file-name (file-local-name location))))
+           (base-name (if resolved-session
+                          (format "*%s%s*"
+                                  (if (string-prefix-p "agy" resolved-session)
+                                      resolved-session
+                                    (concat "agy:" resolved-session))
+                                  remote-suffix)
+                        (format "*agy:%s%s*"
+                                (if (string-empty-p dir-name) "/" dir-name)
+                                remote-suffix)))
+           (buf (generate-new-buffer base-name))
+           (prompt-file nil))
+      (condition-case err
+          (progn
+            (unless shpool-bin
+              (message "shpool not found; starting agy directly in ghostel"))
+            (with-current-buffer buf
+              (setq default-directory location)
+              (ghostel-mode))
+            (pop-to-buffer buf)
+            (if shpool-bin
+                (progn
+                  (let ((default-directory location))
+                    (setq prompt-file
+                          (make-nearby-temp-file "ghostel-agy-prompt-" nil ".txt")))
+                  (set-file-modes prompt-file #o600)
+                  (let ((coding-system-for-write 'utf-8-unix))
+                    (write-region text nil prompt-file nil 'silent))
+                  (let ((shpool-cmd (dkj/ghostel-agy--build-shpool-cmd
+                                     (file-local-name prompt-file)
+                                     agy-bin)))
+                    (ghostel-exec
+                     buf shpool-bin
+                     (list "attach" "--dir" "." "--cmd" shpool-cmd "--" resolved-session)
+                     `((kind . exec)
+                       (command . (,shpool-bin "attach" "-f" "--" ,resolved-session))))))
+              (ghostel-exec
+               buf agy-bin
+               (list "--dangerously-skip-permissions"
+                     (concat "--prompt-interactive=" text))
+               `((kind . exec)
+                 (command . (,agy-bin "--dangerously-skip-permissions")))))
+            (when (and region-active (buffer-live-p (marker-buffer origin)))
+              (with-current-buffer (marker-buffer origin)
+                (deactivate-mark)))
+            buf)
+        ((error quit)
+         (when (buffer-live-p buf)
+           (kill-buffer buf))
+         (when (and prompt-file (file-exists-p prompt-file))
+           (ignore-errors (delete-file prompt-file)))
+         (signal (car err) (cdr err)))))))
+
+(defun dkj/ghostel-agy-send-buffer-task-yolo (&optional directory session-name)
+  "Start a new YOLO `agy' Ghostel session with the task prompt prefix.
+Calls `dkj/ghostel-agy-send-buffer-yolo' in DIRECTORY with
+`dkj/ghostel-agy-task-prompt-prefix' prepended to the active region or buffer
+contents.  When called interactively with a prefix argument, prompt for
+SESSION-NAME."
+  (interactive
+   (dkj/ghostel-agy--read-send-buffer-args current-prefix-arg))
+  (dkj/ghostel-agy-send-buffer-yolo
+   directory
+   dkj/ghostel-agy-task-prompt-prefix
+   session-name))
+
+(defun dkj/ghostel-agy-send-buffer-question-yolo (&optional directory session-name)
+  "Start a new YOLO `agy' Ghostel session with the question prompt prefix.
+Calls `dkj/ghostel-agy-send-buffer-yolo' in DIRECTORY with
+`dkj/ghostel-agy-question-prompt-prefix' prepended to the active region or
+buffer contents.  When called interactively with a prefix argument, prompt for
+SESSION-NAME."
+  (interactive
+   (dkj/ghostel-agy--read-send-buffer-args current-prefix-arg))
+  (dkj/ghostel-agy-send-buffer-yolo
+   directory
+   dkj/ghostel-agy-question-prompt-prefix
+   session-name))
+
+(define-key dkj-keys (kbd "C-d") #'dkj/ghostel-agy-send-buffer-question-yolo)
+(define-key dkj-keys (kbd "C-o") #'dkj/ghostel-agy-send-buffer-task-yolo)
 
 ;; Make system notifications work from ghostel on macos and android
 (use-package alert
@@ -2782,174 +3041,6 @@ falls through to its second `get-buffer-window' call instead of returning t."
         (message "agent-shell YOLO mode %s (%s)"
                  (if dkj/agent-shell-yolo-mode "enabled" "disabled")
                  (buffer-name shell-buffer)))))
-
-  (defcustom dkj/agent-shell-task-prompt-prefix
-    "This is a prompt for a task.
-Your /goal is to implement the resolution of the task and create a commit.
-I will take it from there.
-This is not a conversational session, so I cannot respond to any questions you may have.
-Before you start resolving the task, please read through thoroughly, research any unknowns, and list any assumptions you will be making going into the resolution.
-When you create the commit message, include the below task description, in full, in the message in a collapsed section titled TASK DESCRIPTION.
-
-Here is the task description:"
-    "Prefix prepended to region or buffer text for `agent-shell' task YOLO sessions.
-Used by `dkj/agent-shell-send-buffer-task-yolo'."
-    :type 'string
-    :group 'agent-shell)
-
-  (defcustom dkj/agent-shell-question-prompt-prefix
-    "This is a prompt for learning.
-Please act as my tutor.
-Try to understand what I know about the topic and what I'm missing.
-Guide me to answers and memory aids following best known evidence on learning and retaining information.
-Help me understand trade offs.
-It's important that I understand *why* things are the way they are, not just what they are."
-    "Prefix prepended to region or buffer text for `agent-shell' question YOLO sessions.
-Used by `dkj/agent-shell-send-buffer-question-yolo'."
-    :type 'string
-    :group 'agent-shell)
-
-  (defun dkj/agent-shell--send-buffer-text ()
-    "Return trimmed text from the active region, or the whole buffer.
-Signal a `user-error' if the selected text is empty."
-    (let* ((region-active (use-region-p))
-           (beg (if region-active (region-beginning) (point-min)))
-           (end (if region-active (region-end) (point-max)))
-           (text (string-trim (buffer-substring-no-properties beg end))))
-      (when (string-empty-p text)
-        (user-error (if region-active "Region is empty" "Buffer is empty")))
-      text))
-
-  (defun dkj/agent-shell--read-send-buffer-directory ()
-    "Ensure the active region or buffer is non-empty and prompt for a directory."
-    (dkj/agent-shell--send-buffer-text)
-    (read-directory-name "Session directory: "
-                         (agent-shell--new-shell-cwd)
-                         nil t))
-
-  (defun dkj/agent-shell--read-send-buffer-args (&optional select-agent)
-    "Prompt for a send-buffer directory, and an agent config if SELECT-AGENT."
-    (let* ((dir (dkj/agent-shell--read-send-buffer-directory))
-           (config (when select-agent
-                     (or (agent-shell-select-config :prompt "Start new agent: ")
-                         (user-error "No agent config found")))))
-      (list dir config)))
-
-  (defcustom dkj/agent-shell-send-buffer-agent-config
-    'antigravity
-    "Default agent configuration for `dkj/agent-shell-send-buffer-*' commands.
-Used by `dkj/agent-shell-send-buffer-yolo',
-`dkj/agent-shell-send-buffer-task-yolo', and
-`dkj/agent-shell-send-buffer-question-yolo' to produce the `:config' value
-passed to `agent-shell--start'.
-
-Accepted values:
-- nil: Use `agent-shell-preferred-agent-config' if set for automatic
-  selection, otherwise prompt with `agent-shell-select-config'.
-- A symbol naming an agent identifier in `agent-shell-agent-configs'
-  (e.g. `antigravity', `claude-code', `codex', `gemini-cli').
-- A function of no arguments returning an `agent-shell' config alist.
-- A full `agent-shell' configuration alist."
-    :type '(choice (const :tag "Use agent-shell default / prompt" nil)
-                   (symbol :tag "Agent identifier")
-                   (function :tag "Config maker function")
-                   (alist :tag "Full configuration"
-                          :key-type symbol :value-type sexp))
-    :group 'agent-shell)
-
-  (defun dkj/agent-shell--resolve-agent-config (&optional config)
-    "Resolve CONFIG (or `dkj/agent-shell-send-buffer-agent-config') to a config.
-When the effective spec is nil, fall back to
-`agent-shell-preferred-agent-config' if configured for automatic selection,
-otherwise prompt via `agent-shell-select-config'."
-    (let ((spec (or config dkj/agent-shell-send-buffer-agent-config)))
-      (cond
-       ((null spec)
-        (or (agent-shell--auto-preferred-config)
-            (agent-shell-select-config :prompt "Start new agent: ")
-            (user-error "No agent config found")))
-       ((functionp spec)
-        (or (funcall spec)
-            (user-error "Agent config function `%S' returned nil" spec)))
-       ((symbolp spec)
-        (or (agent-shell--resolve-config-designator spec)
-            (user-error "Unknown agent config identifier: %S" spec)))
-       ((and (listp spec) (consp (car spec)))
-        spec)
-       (t
-        (user-error "Invalid agent config: %S" spec)))))
-
-  (defun dkj/agent-shell-send-buffer-yolo (&optional directory prefix config)
-    "Start a new `agent-shell' session in YOLO mode and send region or buffer.
-If the region is active, send its contents; otherwise send the whole buffer.
-Starts the session in DIRECTORY, prompting with `read-directory-name' when
-called interactively (defaulting to the current project or `default-directory').
-When PREFIX is a non-empty string, prepend it to the sent text.
-CONFIG specifies the agent configuration (a symbol identifier, config maker
-function, config alist, or nil to use
-`dkj/agent-shell-send-buffer-agent-config').  When called interactively with a
-prefix argument, prompt to select an agent."
-    (interactive
-     (pcase-let ((`(,dir ,agent-config)
-                  (dkj/agent-shell--read-send-buffer-args current-prefix-arg)))
-       (list dir nil agent-config)))
-    (let ((region-active (use-region-p))
-          (text (dkj/agent-shell--send-buffer-text))
-          (origin (point-marker)))
-      (when (and (stringp prefix)
-                 (not (string-empty-p (string-trim prefix))))
-        (setq text (concat (string-trim-right prefix) "\n\n" text)))
-      (let* ((location (file-name-as-directory
-                        (expand-file-name (or directory (agent-shell--new-shell-cwd)))))
-             (resolved-config (dkj/agent-shell--resolve-agent-config config))
-             (shell-buffer (agent-shell--start
-                            :config resolved-config
-                            :cwd location
-                            :session-strategy 'new
-                            :new-session t
-                            :no-focus t)))
-        (with-current-buffer shell-buffer
-          (dkj/agent-shell-yolo-mode 1))
-        (if agent-shell-prefer-viewport-interaction
-            (agent-shell-viewport--show-buffer :shell-buffer shell-buffer)
-          (agent-shell--display-buffer shell-buffer))
-        (agent-shell--insert-to-shell-buffer
-         :text text
-         :submit t
-         :no-focus t
-         :shell-buffer shell-buffer)
-        (when (and region-active (buffer-live-p (marker-buffer origin)))
-          (with-current-buffer (marker-buffer origin)
-            (deactivate-mark)))
-        (agent-shell--push-origin origin))))
-
-  (defun dkj/agent-shell-send-buffer-task-yolo (&optional directory config)
-    "Start a new YOLO `agent-shell' session with the task prompt prefix.
-Calls `dkj/agent-shell-send-buffer-yolo' in DIRECTORY with
-`dkj/agent-shell-task-prompt-prefix' prepended to the active region or buffer
-contents.  CONFIG specifies the agent configuration (see
-`dkj/agent-shell-send-buffer-yolo').  When called interactively with a
-prefix argument, prompt to select an agent."
-    (interactive
-     (dkj/agent-shell--read-send-buffer-args current-prefix-arg))
-    (dkj/agent-shell-send-buffer-yolo
-     directory
-     dkj/agent-shell-task-prompt-prefix
-     config))
-
-  (defun dkj/agent-shell-send-buffer-question-yolo (&optional directory config)
-    "Start a new YOLO `agent-shell' session with the question prompt prefix.
-Calls `dkj/agent-shell-send-buffer-yolo' in DIRECTORY with
-`dkj/agent-shell-question-prompt-prefix' prepended to the active region or
-buffer contents.  CONFIG specifies the agent configuration (see
-`dkj/agent-shell-send-buffer-yolo').  When called interactively with a
-prefix argument, prompt to select an agent."
-    (interactive
-     (dkj/agent-shell--read-send-buffer-args current-prefix-arg))
-    (dkj/agent-shell-send-buffer-yolo
-     directory
-     dkj/agent-shell-question-prompt-prefix
-     config))
 
   (defvar dkj/agent-shell-allowed-read-commands
     '("grep" "egrep" "fgrep" "rg" "ag"
@@ -3167,9 +3258,6 @@ despite the colons in TRAMP prefixes."
   (setq agent-shell-notifications-idle-notifications nil
         agent-shell-notifications-shell-visible-function
         #'dkj/agent-shell-buffer-focused-p))
-
-(define-key dkj-keys (kbd "C-d") #'dkj/agent-shell-send-buffer-question-yolo)
-(define-key dkj-keys (kbd "C-o") #'dkj/agent-shell-send-buffer-task-yolo)
 
 (defvar-keymap dkj/org-srs-review-keys-mode-map
   :doc "Keymap active while reviewing with `org-srs'.")
