@@ -3385,19 +3385,40 @@ Before you start resolving the task, please read through thoroughly, research an
 When you create the commit message, include the below task description, in full, in the message in a collapsed section titled TASK DESCRIPTION.
 
 Here is the task description:"
-    "Prefix prepended to buffer text for `agent-shell' task YOLO sessions.
+    "Prefix prepended to region or buffer text for `agent-shell' task YOLO sessions.
 Used by `dkj/agent-shell-send-buffer-task-yolo'."
     :type 'string
     :group 'agent-shell)
 
-  (defun dkj/agent-shell--read-send-buffer-directory ()
-    "Ensure the current buffer is non-empty and prompt for a session directory."
-    (let ((text (string-trim (buffer-substring-no-properties (point-min) (point-max)))))
+  (defcustom dkj/agent-shell-question-prompt-prefix
+    "This is a prompt for learning.
+Please act as my tutor.
+Try to understand what I know about the topic and what I'm missing.
+Guide me to answers and memory aids following best known evidence on learning and retaining information.
+Help me understand trade offs.
+It's important that I understand /why/ things are the way they are, not just what they are."
+    "Prefix prepended to region or buffer text for `agent-shell' question YOLO sessions.
+Used by `dkj/agent-shell-send-buffer-question-yolo'."
+    :type 'string
+    :group 'agent-shell)
+
+  (defun dkj/agent-shell--send-buffer-text ()
+    "Return trimmed text from the active region, or the whole buffer.
+Signal a `user-error' if the selected text is empty."
+    (let* ((region-active (use-region-p))
+           (beg (if region-active (region-beginning) (point-min)))
+           (end (if region-active (region-end) (point-max)))
+           (text (string-trim (buffer-substring-no-properties beg end))))
       (when (string-empty-p text)
-        (user-error "Buffer is empty"))
-      (read-directory-name "Session directory: "
-                           (agent-shell--new-shell-cwd)
-                           nil t)))
+        (user-error (if region-active "Region is empty" "Buffer is empty")))
+      text))
+
+  (defun dkj/agent-shell--read-send-buffer-directory ()
+    "Ensure the active region or buffer is non-empty and prompt for a directory."
+    (dkj/agent-shell--send-buffer-text)
+    (read-directory-name "Session directory: "
+                         (agent-shell--new-shell-cwd)
+                         nil t))
 
   (defun dkj/agent-shell--read-send-buffer-args (&optional select-agent)
     "Prompt for a send-buffer directory, and an agent config if SELECT-AGENT."
@@ -3410,8 +3431,9 @@ Used by `dkj/agent-shell-send-buffer-task-yolo'."
   (defcustom dkj/agent-shell-send-buffer-agent-config
     'antigravity
     "Default agent configuration for `dkj/agent-shell-send-buffer-*' commands.
-Used by `dkj/agent-shell-send-buffer-yolo' and
-`dkj/agent-shell-send-buffer-task-yolo' to produce the `:config' value
+Used by `dkj/agent-shell-send-buffer-yolo',
+`dkj/agent-shell-send-buffer-task-yolo', and
+`dkj/agent-shell-send-buffer-question-yolo' to produce the `:config' value
 passed to `agent-shell--start'.
 
 Accepted values:
@@ -3451,10 +3473,11 @@ otherwise prompt via `agent-shell-select-config'."
         (user-error "Invalid agent config: %S" spec)))))
 
   (defun dkj/agent-shell-send-buffer-yolo (&optional directory prefix config)
-    "Start a new `agent-shell' session in YOLO mode and send the buffer.
+    "Start a new `agent-shell' session in YOLO mode and send region or buffer.
+If the region is active, send its contents; otherwise send the whole buffer.
 Starts the session in DIRECTORY, prompting with `read-directory-name' when
 called interactively (defaulting to the current project or `default-directory').
-When PREFIX is a non-empty string, prepend it to the buffer contents.
+When PREFIX is a non-empty string, prepend it to the sent text.
 CONFIG specifies the agent configuration (a symbol identifier, config maker
 function, config alist, or nil to use
 `dkj/agent-shell-send-buffer-agent-config').  When called interactively with a
@@ -3463,10 +3486,9 @@ prefix argument, prompt to select an agent."
      (pcase-let ((`(,dir ,agent-config)
                   (dkj/agent-shell--read-send-buffer-args current-prefix-arg)))
        (list dir nil agent-config)))
-    (let ((text (string-trim (buffer-substring-no-properties (point-min) (point-max))))
+    (let ((region-active (use-region-p))
+          (text (dkj/agent-shell--send-buffer-text))
           (origin (point-marker)))
-      (when (string-empty-p text)
-        (user-error "Buffer is empty"))
       (when (and (stringp prefix)
                  (not (string-empty-p (string-trim prefix))))
         (setq text (concat (string-trim-right prefix) "\n\n" text)))
@@ -3489,13 +3511,16 @@ prefix argument, prompt to select an agent."
          :submit t
          :no-focus t
          :shell-buffer shell-buffer)
+        (when (and region-active (buffer-live-p (marker-buffer origin)))
+          (with-current-buffer (marker-buffer origin)
+            (deactivate-mark)))
         (agent-shell--push-origin origin))))
 
   (defun dkj/agent-shell-send-buffer-task-yolo (&optional directory config)
     "Start a new YOLO `agent-shell' session with the task prompt prefix.
 Calls `dkj/agent-shell-send-buffer-yolo' in DIRECTORY with
-`dkj/agent-shell-task-prompt-prefix' prepended to the buffer contents.
-CONFIG specifies the agent configuration (see
+`dkj/agent-shell-task-prompt-prefix' prepended to the active region or buffer
+contents.  CONFIG specifies the agent configuration (see
 `dkj/agent-shell-send-buffer-yolo').  When called interactively with a
 prefix argument, prompt to select an agent."
     (interactive
@@ -3503,6 +3528,20 @@ prefix argument, prompt to select an agent."
     (dkj/agent-shell-send-buffer-yolo
      directory
      dkj/agent-shell-task-prompt-prefix
+     config))
+
+  (defun dkj/agent-shell-send-buffer-question-yolo (&optional directory config)
+    "Start a new YOLO `agent-shell' session with the question prompt prefix.
+Calls `dkj/agent-shell-send-buffer-yolo' in DIRECTORY with
+`dkj/agent-shell-question-prompt-prefix' prepended to the active region or
+buffer contents.  CONFIG specifies the agent configuration (see
+`dkj/agent-shell-send-buffer-yolo').  When called interactively with a
+prefix argument, prompt to select an agent."
+    (interactive
+     (dkj/agent-shell--read-send-buffer-args current-prefix-arg))
+    (dkj/agent-shell-send-buffer-yolo
+     directory
+     dkj/agent-shell-question-prompt-prefix
      config))
 
   (defvar dkj/agent-shell-allowed-read-commands
@@ -3722,7 +3761,7 @@ despite the colons in TRAMP prefixes."
         agent-shell-notifications-shell-visible-function
         #'dkj/agent-shell-buffer-focused-p))
 
-(define-key dkj-keys (kbd "C-d") #'dkj/agent-shell-send-buffer-yolo)
+(define-key dkj-keys (kbd "C-d") #'dkj/agent-shell-send-buffer-question-yolo)
 (define-key dkj-keys (kbd "C-o") #'dkj/agent-shell-send-buffer-task-yolo)
 #+end_src
 
