@@ -1161,7 +1161,8 @@ When DROP is non-nil, drop that many leading outline headers first."
 
 ;; Remap h (org-agenda-holidays) to org-revert-all-org-buffers
 (with-eval-after-load "org"
-  (define-key org-agenda-mode-map (kbd "h") #'org-revert-all-org-buffers))
+  (define-key org-agenda-mode-map (kbd "h") #'org-revert-all-org-buffers)
+  (define-key org-agenda-mode-map (kbd "C-c C-x C-b") #'org-agenda-tree-to-indirect-buffer))
 
 (setq org-agenda-log-mode-items '(closed clock state))
 
