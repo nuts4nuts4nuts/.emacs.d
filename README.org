@@ -684,6 +684,23 @@ Org-mode is cool. That's an understatement, org-mode is one of the main reasons 
 (with-eval-after-load "org"
   (define-key org-mode-map (kbd "C-c l") #'dkj/org-id-insert-link))
 
+;; Work around upstream Org bug where `org-agenda-open-link' runs
+;; `org-open-at-point' inside `with-current-buffer', tricking `org-id-open'
+;; into skipping `switch-to-buffer-other-window' when source and target ID
+;; live in the same file.
+(defun dkj/org-id-open-ensure-visible (&rest _)
+  "Ensure the target buffer of `org-id-open' is displayed in a window."
+  (unless (eq (window-buffer) (current-buffer))
+    (let ((pos (point))
+          (cmd (or (cdr (assq (cdr (assq 'file org-link-frame-setup))
+                              '((find-file . switch-to-buffer)
+                                (find-file-other-window . switch-to-buffer-other-window)
+                                (find-file-other-frame . switch-to-buffer-other-frame))))
+                   #'switch-to-buffer-other-window)))
+      (funcall cmd (current-buffer))
+      (goto-char pos))))
+(advice-add 'org-id-open :after #'dkj/org-id-open-ensure-visible)
+
 ;; Much more complicated fuzzy-completing clock into header from clock history
 ;; Written by Gemini
 (defun dkj/org-clock-anywhere ()
