@@ -3227,7 +3227,7 @@ Used by `dkj/ghostel-agy-send-buffer-task-yolo'."
   "This is a prompt for learning.
 Please act as my tutor.
 Try to understand what I know about the topic and what I'm missing.
-Guide me to answers and memory aids following best known evidence on learning and retaining information.
+Guide me to answers following best known evidence on learning and retaining information.
 Help me understand trade offs.
 It's important that I understand *why* things are the way they are, not just what they are."
   "Prefix prepended to region or buffer text for `agy' question YOLO sessions.
