@@ -1739,12 +1739,59 @@ and leaving a noweb reference in its place."
              (buffer-modified-p))
     (save-buffer)))
 
+(defun dkj/pdf-view-image-size-unwrap-slice (orig-fn &optional displayed-p window page)
+  "Unwrap `(slice ...)' display specs before `image-size' when DISPLAYED-P is nil.
+Works around `pdf-tools' bug #339 so highlighting, region display, and annotation
+lookup work while `pdf-view-auto-slice-minor-mode' or manual slicing is active."
+  (if displayed-p
+      (funcall orig-fn displayed-p window page)
+    (let* ((display-prop
+            (if (bound-and-true-p pdf-view-roll-minor-mode)
+                (let* ((win (if (windowp window) window (selected-window)))
+                       (pg (or page (pdf-view-current-page win))))
+                  (unless (memq pg (image-mode-window-get 'displayed-pages win))
+                    (pdf-view-display-page pg win))
+                  (overlay-get (pdf-roll-page-overlay pg win) 'display))
+              (if (windowp window)
+                  (with-selected-window window (image-get-display-property))
+                (image-get-display-property))))
+           (image (cond
+                   ((eq (car-safe display-prop) 'image) display-prop)
+                   ((consp display-prop) (assoc 'image display-prop)))))
+      (if image
+          (image-size image t)
+        (funcall orig-fn displayed-p window page)))))
+
+(defun dkj/pdf-auto-slice-ensure ()
+  "Ensure visible windows of this PDF buffer are sliced when auto-slice is on."
+  (when (and (derived-mode-p 'pdf-view-mode)
+             (bound-and-true-p pdf-view-auto-slice-minor-mode))
+    (dolist (win (get-buffer-window-list nil nil t))
+      (when (and (pdf-util-pdf-window-p win)
+                 (not (pdf-view-current-slice win))
+                 (integerp (pdf-view-current-page win)))
+        (ignore-errors
+          (pdf-view-set-slice-from-bounding-box win))))))
+
+(defun dkj/pdf-toggle-auto-slice ()
+  "Toggle `pdf-view-auto-slice-minor-mode' in the current PDF buffer."
+  (interactive)
+  (pdf-view-auto-slice-minor-mode 'toggle)
+  (when pdf-view-auto-slice-minor-mode
+    (dkj/pdf-auto-slice-ensure))
+  (force-mode-line-update)
+  (message "PDF auto-slice: %s"
+           (if pdf-view-auto-slice-minor-mode "ON" "OFF")))
+
 (defun dkj/pdf-view-setup ()
-  "Configure per-buffer progress tracking and annotation auto-save for PDFs."
+  "Configure progress tracking, auto-slice, and annotation auto-save for PDFs."
+  (pdf-view-auto-slice-minor-mode 1)
   (dkj/pdf-restore-place)
   (add-hook 'pdf-view-after-change-page-hook #'dkj/pdf-save-place nil t)
   (add-hook 'kill-buffer-hook #'dkj/pdf-save-place nil t)
-  (add-hook 'pdf-annot-modified-functions #'dkj/pdf-annot-auto-save 90 t))
+  (add-hook 'pdf-annot-modified-functions #'dkj/pdf-annot-auto-save 90 t)
+  (add-hook 'window-configuration-change-hook #'dkj/pdf-auto-slice-ensure nil t)
+  (dkj/pdf-auto-slice-ensure))
 
 (defun dkj/pdf-scroll-up (&optional arg)
   "Scroll PDF down (forward) and persist reading progress."
@@ -1799,14 +1846,28 @@ and leaving a noweb reference in its place."
   (or dkj/pdf-rectangle-mode
       (not (dkj/pdf-page-has-text-p page))))
 
+(defun dkj/pdf--maybe-reset-rectangle-mode (&rest _)
+  "Auto-reset manual `dkj/pdf-rectangle-mode' back to text selection."
+  (when dkj/pdf-rectangle-mode
+    (setq dkj/pdf-rectangle-mode nil)
+    (force-mode-line-update)))
+
+(defun dkj/pdf-mouse-set-region-respect-rect-mode (orig-fn event &optional allow-extend-p rectangle-p selection-style)
+  "Use rectangular selection for mouse drags when `dkj/pdf-use-rectangle-p' is non-nil."
+  (funcall orig-fn event allow-extend-p
+           (or rectangle-p (dkj/pdf-use-rectangle-p))
+           selection-style))
+
 (defun dkj/pdf-toggle-rectangle-mode ()
-  "Toggle rectangular (non-text) box selection in the current PDF buffer."
+  "Toggle one-shot rectangular (image-clip) selection in the current PDF buffer.
+Automatically resets back to text selection after the next highlight."
   (interactive)
   (setq dkj/pdf-rectangle-mode (not dkj/pdf-rectangle-mode))
   (pdf-view-deactivate-region)
+  (force-mode-line-update)
   (message "PDF selection: %s"
            (if dkj/pdf-rectangle-mode
-               "rectangle (box)"
+               "box (one-shot, auto-resets after highlight)"
              "text (auto-box on image-only pages)")))
 
 (defun dkj/pdf-crop-region-to-png (pdf-file page edges &optional out-dir dpi)
@@ -2000,9 +2061,14 @@ Works with both Android touchscreens (`touchscreen-begin') and mouse clicks."
   (define-key pdf-view-mode-map (kbd "h") #'dkj/pdf-quick-highlight)
   (define-key pdf-view-mode-map (kbd "H") #'dkj/pdf-delete-highlight)
   (define-key pdf-view-mode-map (kbd "r") #'dkj/pdf-toggle-rectangle-mode)
+  (define-key pdf-view-mode-map (kbd "s a") #'dkj/pdf-toggle-auto-slice)
+  (advice-add 'pdf-view-image-size :around #'dkj/pdf-view-image-size-unwrap-slice)
+  (advice-add 'pdf-view-mouse-set-region :around #'dkj/pdf-mouse-set-region-respect-rect-mode)
   (add-hook 'pdf-view-mode-hook #'dkj/pdf-view-setup))
 
 (with-eval-after-load 'pdf-annot
+  (advice-add 'pdf-annot-add-highlight-markup-annotation :after
+              #'dkj/pdf--maybe-reset-rectangle-mode)
   (setq pdf-annot-activate-created-annotations nil
         pdf-annot-default-annotation-properties
         '((t (label . "David"))
@@ -2032,19 +2098,28 @@ Works with both Android touchscreens (`touchscreen-begin') and mouse clicks."
 
 (setq dkj/pdf-view-mode-tool-bar-map
       (let ((map (make-sparse-keymap)))
-        (dolist (spec '(("exit"      dkj/pdf-exit-session          pdf-quit-btn        "Save and exit PDF session" "Exit")
-                        ("last-page" dkj/pdf-scroll-down           pdf-scroll-down-btn "Previous page"             "Prev")
-                        ("next-page" dkj/pdf-scroll-up             pdf-scroll-up-btn   "Next page"                 "Next")
-                        ("index"     dkj/pdf-quick-highlight       pdf-highlight-btn   "Highlight selection"       "Mark")
-                        ("delete"    dkj/pdf-delete-highlight      pdf-unhighlight-btn "Tap highlight to delete"   "Unmark")
-                        ("zoom-in"   pdf-view-fit-width-to-window  pdf-fit-width-btn   "Fit page width"            "Fit")
-                        ("home"      dkj/open-agenda-main-one-window pdf-agenda-btn    "Full screen agenda"        "Agenda")))
-          (pcase-let ((`(,icon ,fn ,key ,help ,label) spec))
+        (dolist (spec '(("exit"      dkj/pdf-exit-session            pdf-quit-btn        "Save and exit PDF session"    "Exit")
+                        ("last-page" dkj/pdf-scroll-down             pdf-scroll-down-btn "Previous page"                "Prev")
+                        ("next-page" dkj/pdf-scroll-up               pdf-scroll-up-btn   "Next page"                    "Next")
+                        ("index"     dkj/pdf-quick-highlight         pdf-highlight-btn   "Highlight selection"          "Mark")
+                        ("delete"    dkj/pdf-delete-highlight        pdf-unhighlight-btn "Tap highlight to delete"      "Unmark")
+                        ("copy"      dkj/pdf-toggle-rectangle-mode   pdf-rect-btn        "One-shot box/image highlight" "Box"   dkj/pdf-rectangle-mode)
+                        ("cut"       dkj/pdf-toggle-auto-slice       pdf-slice-btn       "Toggle auto-slice margins"    "Slice" pdf-view-auto-slice-minor-mode)
+                        ("zoom-in"   pdf-view-fit-width-to-window    pdf-fit-width-btn   "Fit page width"               "Fit")
+                        ("home"      dkj/open-agenda-main-one-window pdf-agenda-btn      "Full screen agenda"           "Agenda")))
+          (let ((icon (nth 0 spec))
+                (fn (nth 1 spec))
+                (key (nth 2 spec))
+                (help (nth 3 spec))
+                (label (nth 4 spec))
+                (toggle (nth 5 spec)))
             (define-key-after map (vector key)
               `(menu-item ,label ,fn
                           :image (dkj/pdf-tool-bar-image ,icon)
                           :help ,help
-                          :label ,label))))
+                          :label ,label
+                          ,@(when toggle
+                              `(:button (:toggle . (bound-and-true-p ,toggle))))))))
         map))
 
 (defun dkj/setup-tool-bar-for-pdf-view-mode ()
@@ -3909,7 +3984,7 @@ The DWIM behaviour of this command is as follows:
     (posn-object-x-y posn))
    ((and abs-begin (posn-x-y posn))
     (let* ((xy (posn-x-y posn))
-           (size (pdf-view-image-size t)))
+           (size (pdf-view-image-size)))
       (cons (max 0 (min (car size) (+ (car begin) (- (car xy) (car abs-begin)))))
             (max 0 (min (cdr size) (+ (cdr begin) (- (cdr xy) (cdr abs-begin))))))))
    (t nil)))
@@ -4005,7 +4080,7 @@ Automatically uses rectangle mode on image-only pages (like comics) or when
            (t
             (setq dkj/pdf-touch--anchor (cons page begin))
             (if rect-p
-                (let* ((size (pdf-view-image-size t))
+                (let* ((size (pdf-view-image-size))
                        (p0 (cons (max 0 (- (car begin) 8))
                                  (max 0 (- (cdr begin) 8))))
                        (p1 (cons (min (car size) (+ (car begin) 8))
